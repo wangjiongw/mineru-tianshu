@@ -133,39 +133,61 @@ configure_onnxruntime_thread_defaults()
 # ==============================================================================
 # 2. Dependency Checks & Global Configurations
 # ==============================================================================
-def check_dependency(module_name: str, display_name: str) -> bool:
-    """Helper to check if a module is installed and log the result."""
+def parse_enabled_engines(raw: Optional[str] = None) -> set[str]:
+    """解析 TIANSHU_ENABLED_ENGINES；默认仅启用 mineru，设为 all 可启用全部可选引擎。"""
+    value = (os.getenv("TIANSHU_ENABLED_ENGINES", "mineru") if raw is None else raw).strip().lower()
+    if not value or value == "all" or value == "*":
+        return {"mineru", "paddleocr", "audio", "video", "watermark", "format", "markitdown"}
+    return {item.strip() for item in value.split(",") if item.strip()}
+
+
+ENABLED_ENGINES = parse_enabled_engines()
+logger.info(f"⚙️ Enabled engine groups (TIANSHU_ENABLED_ENGINES): {', '.join(sorted(ENABLED_ENGINES))}")
+
+
+def check_dependency(module_name: str, display_name: str, engine_group: Optional[str] = None) -> bool:
+    """Helper to check if a module is installed and enabled, then log the result."""
+    if engine_group and engine_group not in ENABLED_ENGINES:
+        logger.info(f"⏭️  {display_name} skipped (disabled by TIANSHU_ENABLED_ENGINES)")
+        return False
     available = importlib.util.find_spec(module_name) is not None
     icon = "✅" if available else "ℹ️ "
     msg = "available" if available else "not available (optional)"
     logger.info(f"{icon} {display_name} {msg}")
     return available
 
-# Check optional dependencies
-MARKITDOWN_AVAILABLE = False
-try:
-    from markitdown import MarkItDown
-    MARKITDOWN_AVAILABLE = True
-    logger.info("✅ MarkItDown available")
-except ImportError:
-    logger.info("ℹ️  MarkItDown not available (optional)")
 
-PADDLEOCR_VL_AVAILABLE = check_dependency("paddleocr_vl", "PaddleOCR-VL")
-PADDLEOCR_VL_VLLM_AVAILABLE = check_dependency("paddleocr_vl_vllm", "PaddleOCR-VL-VLLM")
-MINERU_PIPELINE_AVAILABLE = check_dependency("mineru_pipeline", "MinerU Pipeline")
-SENSEVOICE_AVAILABLE = check_dependency("audio_engines", "SenseVoice")
-VIDEO_ENGINE_AVAILABLE = check_dependency("video_engines", "Video Engine")
-WATERMARK_REMOVAL_AVAILABLE = check_dependency("remove_watermark", "Watermark Removal")
+# Check optional dependencies (lazy/on-demand by TIANSHU_ENABLED_ENGINES)
+MARKITDOWN_AVAILABLE = False
+if "markitdown" in ENABLED_ENGINES:
+    try:
+        from markitdown import MarkItDown  # noqa: F401
+        MARKITDOWN_AVAILABLE = True
+        logger.info("✅ MarkItDown available")
+    except ImportError:
+        logger.info("ℹ️  MarkItDown not available (optional)")
+else:
+    logger.info("⏭️  MarkItDown skipped (disabled by TIANSHU_ENABLED_ENGINES)")
+
+PADDLEOCR_VL_AVAILABLE = check_dependency("paddleocr_vl", "PaddleOCR-VL", "paddleocr")
+PADDLEOCR_VL_VLLM_AVAILABLE = check_dependency("paddleocr_vl_vllm", "PaddleOCR-VL-VLLM", "paddleocr")
+MINERU_PIPELINE_AVAILABLE = check_dependency("mineru_pipeline", "MinerU Pipeline", "mineru")
+SENSEVOICE_AVAILABLE = check_dependency("audio_engines", "SenseVoice", "audio")
+VIDEO_ENGINE_AVAILABLE = check_dependency("video_engines", "Video Engine", "video")
+WATERMARK_REMOVAL_AVAILABLE = check_dependency("remove_watermark", "Watermark Removal", "watermark")
 
 FORMAT_ENGINES_AVAILABLE = False
-try:
-    from format_engines import FormatEngineRegistry, FASTAEngine, GenBankEngine
-    FormatEngineRegistry.register(FASTAEngine())
-    FormatEngineRegistry.register(GenBankEngine())
-    FORMAT_ENGINES_AVAILABLE = True
-    logger.info(f"✅ Format Engines available: {', '.join(FormatEngineRegistry.get_supported_extensions())}")
-except ImportError as e:
-    logger.info(f"ℹ️  Format Engines not available: {e}")
+if "format" in ENABLED_ENGINES:
+    try:
+        from format_engines import FormatEngineRegistry, FASTAEngine, GenBankEngine
+        FormatEngineRegistry.register(FASTAEngine())
+        FormatEngineRegistry.register(GenBankEngine())
+        FORMAT_ENGINES_AVAILABLE = True
+        logger.info(f"✅ Format Engines available: {', '.join(FormatEngineRegistry.get_supported_extensions())}")
+    except ImportError as e:
+        logger.info(f"ℹ️  Format Engines not available: {e}")
+else:
+    logger.info("⏭️  Format Engines skipped (disabled by TIANSHU_ENABLED_ENGINES)")
 
 
 # ==============================================================================
@@ -581,12 +603,8 @@ class MinerUWorkerAPI(ls.LitAPI):
                     finally:
                         self._finish_task_activity()
                 else:
-                    if loop_count - last_stats_log >= 20:
-                        try:
-                            stats = self.task_db.get_queue_stats()
-                            if loop_count % 100 == 0:
-                                logger.info(f"💤 {self.worker_id} idle. Queue stats: {stats}")
-                        except: pass
+                    if loop_count - last_stats_log >= 100:
+                        logger.info(f"💤 {self.worker_id} idle (polls={loop_count})")
                         last_stats_log = loop_count
                     time.sleep(self.poll_interval)
 

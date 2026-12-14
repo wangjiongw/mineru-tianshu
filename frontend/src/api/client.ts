@@ -18,12 +18,15 @@ function getApiBaseUrl(): string {
   if (import.meta.env.VITE_API_BASE_URL) {
     baseUrl = import.meta.env.VITE_API_BASE_URL
   }
-  // 2. 生产环境：自动使用当前域名 + 后端端口
+  // 2. 生产环境：若显式指定 VITE_API_PORT 则拼接端口，否则默认同源（适配 API 直接托管 dist 与动态端口）
   else if (import.meta.env.PROD) {
-    const protocol = window.location.protocol // http: or https:
-    const hostname = window.location.hostname // 域名或 IP
-    const apiPort = import.meta.env.VITE_API_PORT || '8000' // 后端端口，默认 8000
-    baseUrl = `${protocol}//${hostname}:${apiPort}`
+    if (import.meta.env.VITE_API_PORT) {
+      const protocol = window.location.protocol // http: or https:
+      const hostname = window.location.hostname // 域名或 IP
+      baseUrl = `${protocol}//${hostname}:${import.meta.env.VITE_API_PORT}`
+    } else {
+      baseUrl = window.location.origin
+    }
   }
   // 3. 开发环境：同样使用当前 hostname + 后端端口（支持 Kubernetes 端口映射）
   else {

@@ -275,6 +275,18 @@ return { 'claimed', task_id }
             logger.error(f"❌ Failed to enqueue task {task_id}: {e}")
             return False
 
+    def remove_pending(self, task_id: str) -> bool:
+        """从待处理队列中移除任务（暂停或取消时使用）"""
+        try:
+            pipe = self.client.pipeline()
+            pipe.zrem(self.config.queue_key, task_id)
+            pipe.delete(f"{self.config.task_data_prefix}{task_id}")
+            removed, _ = pipe.execute()
+            return bool(removed)
+        except Exception as e:
+            logger.warning(f"⚠️ Failed to remove pending task {task_id} from Redis: {e}")
+            return False
+
     def dequeue(
         self,
         worker_id: str,

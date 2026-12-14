@@ -649,6 +649,25 @@ class TaskDB:
                 logger.warning(f"⚠️  Failed to enqueue to Redis, SQLite fallback active: {e}")
         return False
 
+    def _remove_from_redis_pending(self, task_id: str) -> bool:
+        """从 Redis 待处理队列移除任务"""
+        if not REDIS_QUEUE_AVAILABLE:
+            return False
+
+        redis_queue = get_redis_queue()
+        if redis_queue:
+            try:
+                return redis_queue.remove_pending(task_id)
+            except Exception as e:
+                logger.warning(f"⚠️  Failed to remove task {task_id} from Redis pending queue: {e}")
+        return False
+
+    def ping(self) -> bool:
+        """轻量数据库连通性探测，不扫描业务表"""
+        with self.get_cursor() as cursor:
+            cursor.execute("SELECT 1")
+            return cursor.fetchone() is not None
+
     def get_next_task(self, worker_id: str, max_retries: int = 3) -> Optional[Dict]:
         """
         获取下一个待处理任务（原子操作，防止并发冲突）
@@ -2142,33 +2161,130 @@ class TaskDB:
 
     def pause_task(self, task_id: str) -> bool:
         """
-        暂停任务：仅允许暂停处于 pending（排队中）的任务
+        暂停任务：暂停 pending 状态任务，并同步从 Redis 待处理队列移除；
+        若为父任务，则联动暂停其全部 pending 子分片。
         """
+        paused_ids: List[str] = []
         with self.get_cursor() as cursor:
-            cursor.execute(
-                """
-                UPDATE tasks 
-                SET status = 'paused' 
-                WHERE task_id = ? AND status = 'pending'
-                """,
-                (task_id,),
-            )
-            return cursor.rowcount > 0
+            cursor.execute("SELECT task_id, status, is_parent FROM tasks WHERE task_id = ?", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+
+            if row["is_parent"]:
+                if row["status"] == "pending":
+                    cursor.execute(
+                        "UPDATE tasks SET status = 'paused' WHERE task_id = ? AND status = 'pending'",
+                        (task_id,),
+                    )
+                    if cursor.rowcount > 0:
+                        paused_ids.append(task_id)
+                cursor.execute(
+                    "SELECT task_id FROM tasks WHERE parent_task_id = ? AND status = 'pending'",
+                    (task_id,),
+                )
+                child_ids = [child["task_id"] for child in cursor.fetchall()]
+                if child_ids:
+                    cursor.execute(
+                        "UPDATE tasks SET status = 'paused' WHERE parent_task_id = ? AND status = 'pending'",
+                        (task_id,),
+                    )
+                    paused_ids.extend(child_ids)
+            else:
+                cursor.execute(
+                    "UPDATE tasks SET status = 'paused' WHERE task_id = ? AND status = 'pending'",
+                    (task_id,),
+                )
+                if cursor.rowcount > 0:
+                    paused_ids.append(task_id)
+
+        for paused_id in paused_ids:
+            self._remove_from_redis_pending(paused_id)
+
+        return bool(paused_ids)
 
     def resume_task(self, task_id: str) -> bool:
         """
-        恢复任务：将 paused 状态的任务重新放回 pending 队列
+        恢复任务：将 paused 任务恢复为 pending，并同步重新入队 Redis；
+        若为父任务，联动恢复并入队其 paused 子分片。
         """
+        resumed_parent = False
+        enqueue_targets: List[Dict] = []
+
         with self.get_cursor() as cursor:
             cursor.execute(
-                """
-                UPDATE tasks 
-                SET status = 'pending' 
-                WHERE task_id = ? AND status = 'paused'
-                """,
+                "SELECT task_id, status, is_parent, priority, file_name, backend FROM tasks WHERE task_id = ?",
                 (task_id,),
             )
-            return cursor.rowcount > 0
+            row = cursor.fetchone()
+            if not row:
+                return False
+
+            if row["is_parent"]:
+                cursor.execute(
+                    """
+                    SELECT task_id, priority, file_name, backend
+                    FROM tasks
+                    WHERE parent_task_id = ? AND status = 'paused'
+                    """,
+                    (task_id,),
+                )
+                paused_children = [dict(child) for child in cursor.fetchall()]
+                if row["status"] == "paused":
+                    cursor.execute(
+                        "UPDATE tasks SET status = 'pending' WHERE task_id = ? AND status = 'paused'",
+                        (task_id,),
+                    )
+                    resumed_parent = cursor.rowcount > 0
+                if paused_children:
+                    cursor.execute(
+                        "UPDATE tasks SET status = 'pending' WHERE parent_task_id = ? AND status = 'paused'",
+                        (task_id,),
+                    )
+                    enqueue_targets.extend(paused_children)
+                elif resumed_parent:
+                    enqueue_targets.append(dict(row))
+            else:
+                if row["status"] != "paused":
+                    return False
+                cursor.execute(
+                    "UPDATE tasks SET status = 'pending' WHERE task_id = ? AND status = 'paused'",
+                    (task_id,),
+                )
+                if cursor.rowcount > 0:
+                    enqueue_targets.append(dict(row))
+
+        if not enqueue_targets and not resumed_parent:
+            return False
+
+        redis_active = REDIS_QUEUE_AVAILABLE and get_redis_queue() is not None
+        if redis_active:
+            failed_ids: List[str] = []
+            for target in enqueue_targets:
+                ok = self._enqueue_to_redis(
+                    target["task_id"],
+                    int(target.get("priority") or 0),
+                    {"file_name": target.get("file_name"), "backend": target.get("backend")},
+                )
+                if not ok:
+                    failed_ids.append(target["task_id"])
+
+            if failed_ids and not _sqlite_queue_fallback_enabled():
+                with self.get_cursor() as cursor:
+                    placeholders = ",".join("?" for _ in failed_ids)
+                    cursor.execute(
+                        f"UPDATE tasks SET status = 'paused' WHERE task_id IN ({placeholders}) AND status = 'pending'",
+                        failed_ids,
+                    )
+                    if resumed_parent and len(failed_ids) == len(enqueue_targets):
+                        cursor.execute(
+                            "UPDATE tasks SET status = 'paused' WHERE task_id = ? AND status = 'pending'",
+                            (task_id,),
+                        )
+                logger.error(f"❌ Failed to re-enqueue resumed task(s) into Redis: {failed_ids}")
+                return False
+
+        return True
 
     def clear_task_cache(self, task_id: str) -> bool:
         """

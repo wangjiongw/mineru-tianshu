@@ -11,6 +11,8 @@ MinerU Tianshu - API Server
 import json
 import os
 import re
+import threading
+import time
 import uuid
 import hashlib
 import shutil  # ✅ 用于删除非空目录
@@ -21,7 +23,7 @@ from typing import Optional
 from urllib.parse import quote, unquote
 
 import uvicorn
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Depends, APIRouter
+from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException, Query, Depends, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from loguru import logger
@@ -38,7 +40,7 @@ from auth import (
 from auth.auth_db import AuthDB
 from auth.routes import router as auth_router
 from artifact_archive import create_task_artifact_archive
-from task_db import TaskDB, is_retryable_sqlite_busy
+from task_db import TaskDB, is_retryable_sqlite_busy, REDIS_QUEUE_AVAILABLE, get_redis_queue
 from version_info import API_VERSION, RELEASE_VERSION, get_version_info
 from pdf_lifecycle import leased_file_response, revoke, runtime_status
 from result_lifecycle import request as request_result, read_lease as result_read_lease, revoke as revoke_result, output_response, runtime_status as result_runtime_status
@@ -114,6 +116,99 @@ else:
     logger.info(f"📊 Using default database path: {db_path}")
     db = TaskDB(db_path)
 auth_db = AuthDB()
+
+# ==============================================================================
+# 轻量内存缓存（队列统计 & 用户默认优先级）与静态前端配置
+# ==============================================================================
+_queue_stats_cache_lock = threading.Lock()
+_queue_stats_cache: dict = {"db_id": None, "expires_at": 0.0, "stats": None}
+
+_user_priority_cache_lock = threading.Lock()
+_user_priority_cache: dict = {}
+
+TASK_LIST_COLUMNS = (
+    "task_id, file_name, file_path, status, priority, backend, options, result_path, "
+    "error_message, created_at, started_at, completed_at, worker_id, shared_read, "
+    "file_hash, lang, method, preserve_all_artifacts, retry_count, parent_task_id, "
+    "is_parent, child_count, child_completed, user_id, merge_owner, merge_claimed_at, "
+    "merge_attempts, merge_error, page_count, processing_seconds, "
+    "worker_group_index, worker_child_index"
+)
+
+
+def _queue_stats_cache_ttl() -> float:
+    try:
+        return max(float(os.getenv("QUEUE_STATS_CACHE_TTL_SECONDS", "3.0")), 0.0)
+    except (TypeError, ValueError):
+        return 3.0
+
+
+def _invalidate_queue_stats_cache() -> None:
+    with _queue_stats_cache_lock:
+        _queue_stats_cache["expires_at"] = 0.0
+        _queue_stats_cache["stats"] = None
+
+
+def _get_cached_queue_stats(use_cache: bool = True) -> dict:
+    ttl = _queue_stats_cache_ttl() if use_cache else 0.0
+    now = time.monotonic()
+    current_db_id = id(db)
+    if ttl > 0:
+        with _queue_stats_cache_lock:
+            if (
+                _queue_stats_cache["db_id"] == current_db_id
+                and _queue_stats_cache["stats"] is not None
+                and now < _queue_stats_cache["expires_at"]
+            ):
+                return dict(_queue_stats_cache["stats"])
+
+    fresh = db.get_queue_stats()
+    if ttl > 0:
+        with _queue_stats_cache_lock:
+            _queue_stats_cache["db_id"] = current_db_id
+            _queue_stats_cache["stats"] = dict(fresh)
+            _queue_stats_cache["expires_at"] = time.monotonic() + ttl
+    return fresh
+
+
+def _split_queue_stats(raw_stats: dict) -> tuple[dict[str, int], dict]:
+    """将业务任务状态计数与 Redis 内部诊断字段拆分，避免 total 误算或类型异常。"""
+    status_counts: dict[str, int] = {}
+    redis_meta: dict = {}
+    for key, value in raw_stats.items():
+        if key.startswith("_redis_"):
+            redis_meta[key[len("_redis_") :]] = value
+        elif key.startswith("_"):
+            continue
+        elif isinstance(value, int) and not isinstance(value, bool):
+            status_counts[key] = value
+    return status_counts, redis_meta
+
+
+def _get_user_default_priority(user_id: str) -> int:
+    ttl = 60.0
+    now = time.monotonic()
+    key = (id(auth_db), user_id)
+    with _user_priority_cache_lock:
+        cached = _user_priority_cache.get(key)
+        if cached and now < cached[1]:
+            return cached[0]
+    priority = auth_db.get_user_default_priority(user_id)
+    with _user_priority_cache_lock:
+        _user_priority_cache[key] = (priority, now + ttl)
+    return priority
+
+
+def _frontend_dist_dir() -> Path:
+    custom = os.getenv("FRONTEND_DIST_DIR")
+    return Path(custom).resolve() if custom else (PROJECT_ROOT / "frontend" / "dist").resolve()
+
+
+def _static_frontend_enabled() -> bool:
+    setting = os.getenv("SERVE_STATIC_FRONTEND", "auto").strip().lower()
+    if setting in ("0", "false", "no", "off"):
+        return False
+    return (_frontend_dist_dir() / "index.html").is_file()
 
 # 注册认证路由
 app.include_router(auth_router)
@@ -201,8 +296,12 @@ def process_markdown_images_legacy(md_content: str, image_dir: Path, result_path
 
 
 @app.get("/", tags=["系统信息"])
-async def root():
-    """API根路径"""
+async def root(request: Request = None):
+    """API根路径；当启用静态前端且浏览器请求 HTML 时直接返回前端入口。"""
+    if request is not None and _static_frontend_enabled():
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept and "application/json" not in accept:
+            return FileResponse(str(_frontend_dist_dir() / "index.html"), media_type="text/html")
     return {
         "service": "MinerU Tianshu",
         "version": RELEASE_VERSION,
@@ -356,8 +455,7 @@ def submit_task(
         # 优先级：调用者未显式指定 (priority=0) 时，回退到用户默认优先级
         if priority == 0:
             try:
-                auth_db = AuthDB()
-                user_priority = auth_db.get_user_default_priority(current_user.user_id)
+                user_priority = _get_user_default_priority(current_user.user_id)
                 if user_priority > 0:
                     priority = user_priority
             except Exception as e:
@@ -394,6 +492,7 @@ def submit_task(
             )
 
         logger.info(f"✅ Task submitted: {task_result['task_id']} - {file.filename}")
+        _invalidate_queue_stats_cache()
         message = "Task submitted successfully"
         if task_result.get("deduped"):
             message = "Task already exists"
@@ -751,6 +850,7 @@ def delete_task(task_id: str, current_user: User = Depends(get_current_active_us
     # 3. 从数据库彻底移除记录
     with db.get_cursor() as cursor:
         cursor.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+    _invalidate_queue_stats_cache()
 
     logger.info(f"🗑️ Task completely deleted: {task_id} by user {current_user.username}")
     return {"success": True, "message": "Task and files completely deleted."}
@@ -791,6 +891,7 @@ def clear_failed_tasks_endpoint(current_user: User = Depends(require_permission(
             cursor.execute("DELETE FROM tasks WHERE task_id = ?", (t_id,))
             deleted_count += 1
 
+    _invalidate_queue_stats_cache()
     logger.info(f"🧹 Cleared {deleted_count} failed tasks from DB and Disk.")
     return {
         "success": True,
@@ -847,6 +948,7 @@ def retry_task(task_id: str, current_user: User = Depends(get_current_active_use
         )
 
     revoke_result(task)
+    _invalidate_queue_stats_cache()
     output_dir = OUTPUT_DIR / task_id
     if retry_info.get("requeued_task_ids") and output_dir.exists():
         try:
@@ -872,6 +974,7 @@ def pause_task_endpoint(task_id: str, current_user: User = Depends(get_current_a
             raise HTTPException(status_code=403, detail="Permission denied")
 
     if db.pause_task(task_id):
+        _invalidate_queue_stats_cache()
         return {"success": True, "message": "Task paused"}
 
     raise HTTPException(status_code=409, detail="Task cannot be paused (must be in pending status)")
@@ -892,6 +995,7 @@ def resume_task_endpoint(task_id: str, current_user: User = Depends(get_current_
             raise HTTPException(status_code=403, detail="Permission denied")
 
     if db.resume_task(task_id):
+        _invalidate_queue_stats_cache()
         return {"success": True, "message": "Task resumed"}
 
     raise HTTPException(status_code=409, detail="Task cannot be resumed (must be in paused status)")
@@ -913,6 +1017,7 @@ def clear_task_cache_endpoint(task_id: str, current_user: User = Depends(get_cur
             raise HTTPException(status_code=403, detail="Permission denied")
 
     revoke_result(task)
+    _invalidate_queue_stats_cache()
     output_dir = OUTPUT_DIR / task_id
     if output_dir.exists():
         try:
@@ -928,11 +1033,13 @@ def clear_task_cache_endpoint(task_id: str, current_user: User = Depends(get_cur
 
 @router.get("/queue/stats", tags=["队列管理"])
 def get_queue_stats(current_user: User = Depends(require_permission(Permission.QUEUE_VIEW))):
-    stats = db.get_queue_stats()
+    raw_stats = _get_cached_queue_stats()
+    status_counts, redis_meta = _split_queue_stats(raw_stats)
     return {
         "success": True,
-        "stats": stats,
-        "total": sum(stats.values()),
+        "stats": status_counts,
+        "redis": redis_meta,
+        "total": sum(status_counts.values()),
         "timestamp": datetime.now().isoformat(),
         "user": current_user.username,
     }
@@ -946,6 +1053,8 @@ def list_tasks(
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     backend: Optional[str] = Query(None, description="筛选后端引擎"),
     search: Optional[str] = Query(None, description="搜索文件名或任务ID"),
+    top_level_only: bool = Query(True, description="仅返回顶层任务（隐藏拆页子分片）"),
+    parent_task_id: Optional[str] = Query(None, description="按父任务ID筛选子分片"),
     current_user: User = Depends(get_current_active_user),
 ):
     can_view_all = current_user.has_permission(Permission.TASK_VIEW_ALL)
@@ -955,6 +1064,12 @@ def list_tasks(
     if not can_view_all:
         conditions.append("(user_id = ? OR shared_read = 1)")
         params.append(current_user.user_id)
+
+    if parent_task_id:
+        conditions.append("parent_task_id = ?")
+        params.append(parent_task_id)
+    elif top_level_only:
+        conditions.append("parent_task_id IS NULL")
 
     if status:
         conditions.append("status = ?")
@@ -979,7 +1094,7 @@ def list_tasks(
 
         query_params = params + [page_size, offset]
         data_sql = f"""
-            SELECT * FROM tasks
+            SELECT {TASK_LIST_COLUMNS} FROM tasks
             {where_clause}
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
@@ -1004,6 +1119,7 @@ def cleanup_old_tasks(
     current_user: User = Depends(require_permission(Permission.QUEUE_MANAGE)),
 ):
     deleted_count = db.cleanup_old_task_records(days)
+    _invalidate_queue_stats_cache()
     logger.info(f"🧹 Cleaned up {deleted_count} old tasks by {current_user.username}")
     return {
         "success": True,
@@ -1018,6 +1134,7 @@ def reset_stale_tasks(
     current_user: User = Depends(require_permission(Permission.QUEUE_MANAGE)),
 ):
     reset_count = db.reset_stale_tasks(timeout_minutes)
+    _invalidate_queue_stats_cache()
     logger.info(f"🔄 Reset {reset_count} stale tasks by {current_user.username}")
     return {
         "success": True,
@@ -1136,10 +1253,55 @@ def version_info():
     return {**get_version_info(), "pdf_storage": runtime_status(), "result_storage": result_runtime_status()}
 
 
+@router.get("/healthz", tags=["系统信息"])
+def healthz_check():
+    """轻量存活与依赖探针：不扫描全表，适用于高频探活与 Watchdog。"""
+    try:
+        if hasattr(db, "ping"):
+            db_ok = db.ping()
+        else:
+            with db.get_cursor() as cursor:
+                cursor.execute("SELECT 1")
+                db_ok = cursor.fetchone() is not None
+        if not db_ok:
+            raise RuntimeError("Database ping failed")
+    except Exception as e:
+        logger.error(f"Healthz DB check failed: {e}")
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "database": "error", "error": str(e)})
+
+    redis_status = "disabled"
+    redis_enabled = os.getenv("REDIS_QUEUE_ENABLED", "false").lower() == "true"
+    if redis_enabled and REDIS_QUEUE_AVAILABLE:
+        try:
+            rq = get_redis_queue()
+            if rq and rq.is_available():
+                redis_status = "connected"
+            else:
+                redis_status = "unavailable"
+                if os.getenv("SQLITE_QUEUE_FALLBACK", "false").lower() != "true":
+                    return JSONResponse(
+                        status_code=503,
+                        content={"status": "unhealthy", "database": "connected", "redis": redis_status},
+                    )
+        except Exception as e:
+            logger.error(f"Healthz Redis check failed: {e}")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unhealthy", "database": "connected", "redis": "error", "error": str(e)},
+            )
+
+    return {
+        "status": "ok",
+        "timestamp": datetime.now().isoformat(),
+        "database": "connected",
+        "redis": redis_status,
+    }
+
+
 @router.get("/health", tags=["系统信息"])
 def health_check():
     try:
-        stats = db.get_queue_stats()
+        stats = _get_cached_queue_stats()
         return {
             "status": "healthy",
             "timestamp": datetime.now().isoformat(),
@@ -1213,8 +1375,30 @@ def serve_upload_file(file_path: str):
 
 app.include_router(router, prefix="/api/v1")
 
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_static_frontend(full_path: str):
+    """生产模式静态前端托管（SPA history fallback），不影响 /api 与文档路由。"""
+    if not _static_frontend_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    normalized = full_path.lstrip("/")
+    if normalized in ("api", "docs", "redoc", "openapi.json") or normalized.startswith(("api/", "docs/", "redoc/")):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    dist_dir = _frontend_dist_dir()
+    candidate = (dist_dir / normalized).resolve()
+    if normalized and candidate.is_relative_to(dist_dir) and candidate.is_file():
+        media_type, _ = mimetypes.guess_type(candidate)
+        return FileResponse(str(candidate), media_type=media_type)
+
+    return FileResponse(str(dist_dir / "index.html"), media_type="text/html")
+
+
 logger.info(f"📁 File service mounted: /api/v1/files/output -> {OUTPUT_DIR}")
 logger.info(f"📁 File service mounted: /api/v1/files/upload -> {UPLOAD_DIR}")
+if _static_frontend_enabled():
+    logger.info(f"🌐 Static frontend mounted from: {_frontend_dist_dir()}")
 
 if __name__ == "__main__":
     api_port = int(os.getenv("API_PORT", "8000"))
