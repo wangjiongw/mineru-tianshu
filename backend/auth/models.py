@@ -6,7 +6,7 @@ MinerU Tianshu - Authentication Models
 """
 
 from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
+from typing import List, Optional
 from datetime import datetime
 from enum import Enum
 
@@ -70,8 +70,32 @@ ROLE_PERMISSIONS = {
         Permission.TASK_DELETE_OWN,
         Permission.QUEUE_VIEW,
         Permission.APIKEY_CREATE,
+        Permission.APIKEY_DELETE,
         Permission.APIKEY_LIST_OWN,
     ],
+}
+
+# API Key 作用域定义及与 RBAC 权限的映射
+VALID_API_KEY_SCOPES = ("tasks:submit", "tasks:read", "queue:manage")
+DEFAULT_API_KEY_SCOPES = ["tasks:submit", "tasks:read"]
+
+SCOPE_PERMISSIONS = {
+    "tasks:submit": {
+        Permission.TASK_SUBMIT,
+    },
+    "tasks:read": {
+        Permission.TASK_VIEW_OWN,
+        Permission.TASK_VIEW_ALL,
+        Permission.QUEUE_VIEW,
+        Permission.SYSTEM_STATS,
+    },
+    "queue:manage": {
+        Permission.QUEUE_MANAGE,
+        Permission.QUEUE_VIEW,
+        Permission.TASK_DELETE_OWN,
+        Permission.TASK_DELETE_ALL,
+        Permission.SYSTEM_STATS,
+    },
 }
 
 
@@ -89,10 +113,34 @@ class User(BaseModel):
     sso_subject: Optional[str] = None  # SSO 用户唯一标识
     created_at: datetime
     last_login: Optional[datetime] = None
+    # 当通过 Scoped API Key 认证时，记录该 Key 授予的作用域（仅用于收窄权限，不序列化输出）
+    api_key_scopes: Optional[List[str]] = Field(default=None, exclude=True)
+    api_key_id: Optional[str] = Field(default=None, exclude=True)
+
+    def has_role_permission(self, permission: Permission) -> bool:
+        """仅检查用户所属角色是否具备指定权限"""
+        return permission in ROLE_PERMISSIONS.get(self.role, [])
+
+    def has_scope(self, scope: str) -> bool:
+        """检查当前认证上下文是否具备指定 API Key 作用域（非 Scoped API Key 认证放行）"""
+        if self.api_key_scopes is None:
+            return True
+        return scope in self.api_key_scopes
+
+    def has_scope_for_permission(self, permission: Permission) -> bool:
+        """检查 API Key 作用域是否覆盖指定权限"""
+        if self.api_key_scopes is None:
+            return True
+        for scope in self.api_key_scopes:
+            if permission in SCOPE_PERMISSIONS.get(scope, set()):
+                return True
+        return False
 
     def has_permission(self, permission: Permission) -> bool:
-        """检查用户是否拥有指定权限"""
-        return permission in ROLE_PERMISSIONS.get(self.role, [])
+        """检查用户是否拥有指定权限（同时满足 RBAC 与 API Key 作用域）"""
+        if not self.has_role_permission(permission):
+            return False
+        return self.has_scope_for_permission(permission)
 
     def has_role(self, role: UserRole) -> bool:
         """检查用户是否拥有指定角色或更高权限"""
@@ -156,12 +204,18 @@ class APIKey(BaseModel):
 
     key_id: str
     user_id: str
-    api_key: str  # 哈希后的 key
+    key_hash: str  # SHA-256 哈希后的 key
+    key_prefix: str  # Key 前缀 (如 "ts_abcd1234")
     name: str  # API Key 名称/描述
-    prefix: str  # Key 前缀 (用于识别,如 "sk-abc...")
+    scopes: List[str] = Field(default_factory=lambda: list(DEFAULT_API_KEY_SCOPES))
     is_active: bool = True
     created_at: datetime
     expires_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    last_used_at: Optional[datetime] = None
+    # 向后兼容字段
+    api_key: Optional[str] = None
+    prefix: Optional[str] = None
     last_used: Optional[datetime] = None
 
 
@@ -169,6 +223,7 @@ class APIKeyCreate(BaseModel):
     """创建 API Key 请求"""
 
     name: str = Field(..., min_length=1, max_length=100)
+    scopes: Optional[List[str]] = Field(default=None)
     expires_days: Optional[int] = Field(None, gt=0, le=3650)  # 最长 10 年
 
 
@@ -176,9 +231,11 @@ class APIKeyResponse(BaseModel):
     """API Key 创建响应 (只返回一次完整 key)"""
 
     key_id: str
-    api_key: str  # 完整的 key (只返回一次)
+    key_prefix: str
     prefix: str
+    api_key: str  # 完整的 key (只返回一次)
     name: str
+    scopes: List[str]
     created_at: datetime
     expires_at: Optional[datetime] = None
 

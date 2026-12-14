@@ -16,6 +16,7 @@ from .models import User, Permission, UserRole
 # 初始化安全方案
 bearer_scheme = HTTPBearer(auto_error=False)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+API_KEY_PREFIXES = ("ts_", "sk-")
 
 # 全局 AuthDB 实例
 _auth_db: Optional[AuthDB] = None
@@ -36,6 +37,10 @@ def get_current_user_from_token(
     """
     从 Bearer Token 获取当前用户
 
+    支持两种 Bearer 凭据:
+    - `Authorization: Bearer ts_...` (以及历史 `sk-...`) -> 长期 Scoped API Key 校验
+    - 其他 Bearer Token -> JWT Token 校验
+
     Args:
         credentials: HTTP Bearer 认证凭证
         auth_db: 认证数据库实例
@@ -47,8 +52,10 @@ def get_current_user_from_token(
         return None
 
     token = credentials.credentials
-    token_data = verify_token(token)
+    if token.startswith(API_KEY_PREFIXES):
+        return auth_db.verify_api_key(token)
 
+    token_data = verify_token(token)
     if not token_data:
         return None
 
@@ -143,14 +150,35 @@ def require_permission(permission: Permission):
     """
 
     def permission_checker(current_user: User = Depends(get_current_active_user)) -> User:
-        if not current_user.has_permission(permission):
+        if not current_user.has_role_permission(permission):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Insufficient permissions: {permission.value} required",
             )
+        if not current_user.has_scope_for_permission(permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"API key scope does not permit: {permission.value}",
+            )
         return current_user
 
     return permission_checker
+
+
+def require_scope(scope: str):
+    """
+    要求 API Key 具备指定作用域的依赖项工厂（JWT 登录用户不受作用域收窄限制）
+    """
+
+    def scope_checker(current_user: User = Depends(get_current_active_user)) -> User:
+        if not current_user.has_scope(scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Insufficient API key scope: {scope} required",
+            )
+        return current_user
+
+    return scope_checker
 
 
 def require_role(role: UserRole):
@@ -182,26 +210,24 @@ def require_role(role: UserRole):
 
 def get_api_key_user(
     user_from_apikey: Optional[User] = Depends(get_current_user_from_apikey),
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
+    auth_db: AuthDB = Depends(get_auth_db),
 ) -> User:
     """
     仅支持 API Key 认证的用户获取 (用于程序化访问)
-
-    Args:
-        user_from_apikey: 从 API Key 获取的用户
-
-    Returns:
-        User: 用户对象
-
-    Raises:
-        HTTPException: 未提供有效的 API Key (401)
+    支持 `X-API-Key: ts_...` 以及 `Authorization: Bearer ts_...`
     """
-    if not user_from_apikey:
+    user = user_from_apikey
+    if not user and credentials and credentials.credentials.startswith(API_KEY_PREFIXES):
+        user = auth_db.verify_api_key(credentials.credentials)
+
+    if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Valid API Key required",
             headers={"WWW-Authenticate": "ApiKey"},
         )
-    return user_from_apikey
+    return user
 
 
 # 可选认证依赖 (不强制要求登录)

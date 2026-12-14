@@ -161,6 +161,85 @@ async def change_password(
 # ==================== API Key 管理 ====================
 
 
+def _create_scoped_api_key(
+    key_data: APIKeyCreate,
+    current_user: User,
+    auth_db: AuthDB,
+) -> APIKeyResponse:
+    try:
+        key_info = auth_db.create_api_key(
+            user_id=current_user.user_id,
+            name=key_data.name,
+            expires_days=key_data.expires_days,
+            scopes=key_data.scopes,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    logger.info(
+        f"✅ API Key created: {key_info['key_prefix']}... for user {current_user.username} "
+        f"(scopes={key_info['scopes']})"
+    )
+
+    return APIKeyResponse(
+        key_id=key_info["key_id"],
+        key_prefix=key_info["key_prefix"],
+        prefix=key_info["prefix"],
+        api_key=key_info["api_key"],
+        name=key_data.name,
+        scopes=key_info["scopes"],
+        created_at=key_info["created_at"],
+        expires_at=key_info["expires_at"],
+    )
+
+
+@router.post("/api-keys", response_model=APIKeyResponse, status_code=status.HTTP_201_CREATED)
+async def create_scoped_api_key(
+    key_data: APIKeyCreate,
+    current_user: User = Depends(require_permission(Permission.APIKEY_CREATE)),
+    auth_db: AuthDB = Depends(get_auth_db),
+):
+    """
+    创建长期 Scoped API Key
+
+    为当前用户创建一个新的 API Key（支持自定义 scopes 与过期天数）。
+    原始明文 api_key 仅在创建时返回一次，请妥善保管。
+    """
+    return _create_scoped_api_key(key_data, current_user, auth_db)
+
+
+@router.get("/api-keys")
+async def list_scoped_api_keys(
+    include_revoked: bool = False,
+    current_user: User = Depends(require_permission(Permission.APIKEY_LIST_OWN)),
+    auth_db: AuthDB = Depends(get_auth_db),
+):
+    """
+    列出当前用户的所有 API Key（不包含原始明文与哈希）
+    """
+    keys = auth_db.list_api_keys(current_user.user_id, include_revoked=include_revoked)
+    return {"success": True, "count": len(keys), "keys": keys}
+
+
+@router.delete("/api-keys/{key_id}")
+async def revoke_scoped_api_key(
+    key_id: str,
+    current_user: User = Depends(require_permission(Permission.APIKEY_DELETE)),
+    auth_db: AuthDB = Depends(get_auth_db),
+):
+    """
+    吊销 API Key（默认仅允许吊销自己的 Key；管理员可吊销任意 Key）
+    """
+    allow_any = current_user.has_permission(Permission.APIKEY_LIST_ALL)
+    success = auth_db.revoke_api_key(key_id, current_user.user_id, allow_any=allow_any)
+
+    if not success:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API Key not found")
+
+    logger.info(f"✅ API Key revoked: {key_id} by user {current_user.username}")
+    return {"success": True, "key_id": key_id, "message": "API Key revoked successfully"}
+
+
 @router.post("/apikeys", response_model=APIKeyResponse, status_code=status.HTTP_201_CREATED)
 async def create_api_key(
     key_data: APIKeyCreate,
@@ -168,26 +247,9 @@ async def create_api_key(
     auth_db: AuthDB = Depends(get_auth_db),
 ):
     """
-    创建 API Key
-
-    为当前用户创建一个新的 API Key。API Key 只会在创建时返回一次，请妥善保管。
+    创建 API Key（向后兼容旧路径）
     """
-    key_info = auth_db.create_api_key(
-        user_id=current_user.user_id,
-        name=key_data.name,
-        expires_days=key_data.expires_days,
-    )
-
-    logger.info(f"✅ API Key created: {key_info['prefix']}... for user {current_user.username}")
-
-    return APIKeyResponse(
-        key_id=key_info["key_id"],
-        api_key=key_info["api_key"],
-        prefix=key_info["prefix"],
-        name=key_data.name,
-        created_at=key_info["created_at"],
-        expires_at=key_info["expires_at"],
-    )
+    return _create_scoped_api_key(key_data, current_user, auth_db)
 
 
 @router.get("/apikeys")
@@ -196,12 +258,10 @@ async def list_api_keys(
     auth_db: AuthDB = Depends(get_auth_db),
 ):
     """
-    列出当前用户的所有 API Key
-
-    返回 API Key 列表，不包含完整的 key，只显示前缀。
+    列出当前用户的所有 API Key（向后兼容旧路径）
     """
     keys = auth_db.list_api_keys(current_user.user_id)
-    return {"success": True, "count": len(keys), "api_keys": keys}
+    return {"success": True, "count": len(keys), "api_keys": keys, "keys": keys}
 
 
 @router.delete("/apikeys/{key_id}")
@@ -211,11 +271,10 @@ async def delete_api_key(
     auth_db: AuthDB = Depends(get_auth_db),
 ):
     """
-    删除 API Key
-
-    删除指定的 API Key。只能删除自己的 API Key。
+    吊销/删除 API Key（向后兼容旧路径）
     """
-    success = auth_db.delete_api_key(key_id, current_user.user_id)
+    allow_any = current_user.has_permission(Permission.APIKEY_LIST_ALL)
+    success = auth_db.revoke_api_key(key_id, current_user.user_id, allow_any=allow_any)
 
     if not success:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API Key not found")

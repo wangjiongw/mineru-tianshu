@@ -449,12 +449,30 @@ class TaskDB:
                 ("processing_seconds", "REAL"),
                 ("worker_group_index", "INTEGER"),
                 ("worker_child_index", "INTEGER"),
+                ("batch_id", "TEXT"),
             ):
                 try:
                     cursor.execute(f"SELECT {column_name} FROM tasks LIMIT 1")
                 except sqlite3.OperationalError:
                     logger.info(f"📊 Migrating database schema: adding {column_name} field")
                     cursor.execute(f"ALTER TABLE tasks ADD COLUMN {column_name} {definition}")
+
+            # 平台原生批次管理表（增量建表，不改变既有 tasks 只读契约）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS batches (
+                    batch_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    user_id TEXT,
+                    source_root TEXT,
+                    output_root TEXT,
+                    default_options TEXT,
+                    status TEXT DEFAULT 'active',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_batch_status ON tasks(batch_id, status)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_batches_user_created ON batches(user_id, created_at DESC)")
 
             # Artifact policy changes the physical result set and must be part
             # of logical-task deduplication. Rebuild only the legacy index so
@@ -550,6 +568,7 @@ class TaskDB:
         file_hash: str = None,
         lang: str = None,
         method: str = None,
+        batch_id: Optional[str] = None,
     ) -> Dict:
         """
         创建新任务（含去重）
@@ -562,9 +581,9 @@ class TaskDB:
                     """
                     INSERT INTO tasks (
                         task_id, file_name, file_path, backend, options, priority,
-                        user_id, file_hash, lang, method, preserve_all_artifacts
+                        user_id, file_hash, lang, method, preserve_all_artifacts, batch_id
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
                         task_id,
@@ -578,6 +597,7 @@ class TaskDB:
                         lang,
                         method,
                         int(preserve_all_artifacts),
+                        batch_id,
                     ),
                 )
         except sqlite3.IntegrityError:
@@ -612,6 +632,10 @@ class TaskDB:
             "file_name": file_name,
             "backend": backend,
         }
+        if batch_id:
+            enqueue_payload["batch_id"] = batch_id
+        if user_id:
+            enqueue_payload["user_id"] = user_id
         enqueued = self._enqueue_to_redis(task_id, priority, enqueue_payload)
         enqueue_failed = REDIS_QUEUE_AVAILABLE and not enqueued and not _sqlite_queue_fallback_enabled()
         if enqueue_failed:

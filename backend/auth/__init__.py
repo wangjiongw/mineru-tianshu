@@ -6,7 +6,14 @@ MinerU Tianshu - Authentication & Authorization Module
 支持本地注册、JWT Token、API Key、SSO 集成
 """
 
-from .models import User, UserRole, Permission, APIKey
+from .models import (
+    User,
+    UserRole,
+    Permission,
+    APIKey,
+    VALID_API_KEY_SCOPES,
+    DEFAULT_API_KEY_SCOPES,
+)
 from .auth_db import AuthDB
 from .jwt_handler import create_access_token, verify_token
 from .dependencies import (
@@ -15,6 +22,7 @@ from .dependencies import (
     get_optional_user,
     require_permission,
     require_role,
+    require_scope,
     get_api_key_user,
 )
 from .sso import SSOProvider, OIDCProvider, SAMLProvider
@@ -24,6 +32,8 @@ __all__ = [
     "UserRole",
     "Permission",
     "APIKey",
+    "VALID_API_KEY_SCOPES",
+    "DEFAULT_API_KEY_SCOPES",
     "AuthDB",
     "create_access_token",
     "verify_token",
@@ -32,6 +42,7 @@ __all__ = [
     "get_optional_user",
     "require_permission",
     "require_role",
+    "require_scope",
     "get_api_key_user",
     "SSOProvider",
     "OIDCProvider",
