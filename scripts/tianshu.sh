@@ -21,7 +21,8 @@ set -o pipefail
 
 # Load persistent instance settings before applying defaults; explicit environment wins.
 _tianshu_instance="${TIANSHU_INSTANCE_ID:-mineru-runner-worker-0}"
-_tianshu_config="${RUNTIME_CONFIG_DIR:-/share/wangjiong/databases/mineru_database/${_tianshu_instance}/runtime_config}/tianshu.env"
+_tianshu_data_root="${DATA_ROOT:-/share/wangjiong/databases/mineru_database}"
+_tianshu_config="${RUNTIME_CONFIG_DIR:-${_tianshu_data_root}/${_tianshu_instance}/runtime_config}/tianshu.env"
 if [ -f "$_tianshu_config" ]; then
     declare -A _tianshu_environment=()
     while IFS= read -r _tianshu_name; do
@@ -38,13 +39,13 @@ if [ -f "$_tianshu_config" ]; then
     }
     unset _tianshu_environment _tianshu_name
 fi
-unset _tianshu_instance _tianshu_config
+unset _tianshu_instance _tianshu_data_root _tianshu_config
 
 # ============================================================================
 # 配置区 - 修改此处即可适配不同环境
 # ============================================================================
 
-PROJECT_ROOT="/data/projects/mineru/mineru-tianshu"
+PROJECT_ROOT="${PROJECT_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
 VERSION_FILE="${PROJECT_ROOT}/VERSION"
 TIANSHU_API_VERSION="${TIANSHU_API_VERSION:-2.0.0}"
 if [ -z "${TIANSHU_RELEASE_VERSION:-}" ]; then
@@ -67,7 +68,7 @@ TIANSHU_BUILD_ID="${TIANSHU_RELEASE_VERSION}+${TIANSHU_GIT_COMMIT:0:12}"
 export TIANSHU_API_VERSION TIANSHU_RELEASE_VERSION TIANSHU_GIT_COMMIT TIANSHU_GIT_DIRTY TIANSHU_BUILD_TIME TIANSHU_BUILD_ID
 
 # VLLM 服务配置
-VLLM_MODEL_PATH="/share/wangjiong/model_zoo/modelscope/models/OpenDataLab/MinerU2___5-Pro-2605-1___2B"
+VLLM_MODEL_PATH="${VLLM_MODEL_PATH:-/share/wangjiong/model_zoo/modelscope/models/OpenDataLab/MinerU2___5-Pro-2605-1___2B}"
 VLLM_BASE_PORT="${VLLM_BASE_PORT:-30025}"
 VLLM_NUM_INSTANCES="${VLLM_NUM_INSTANCES:-}"
 MINERU_ACTIVE_INSTANCE_INDICES="${MINERU_ACTIVE_INSTANCE_INDICES-}"
@@ -108,6 +109,10 @@ MINERU_INTER_OP_NUM_THREADS="${MINERU_INTER_OP_NUM_THREADS:-1}"
 RUSTFS_ENABLED="${RUSTFS_ENABLED:-false}"
 # 本机 vLLM 由本脚本直接托管，不需要每个任务探测 Docker socket。
 VLLM_DOCKER_CONTROLLER_ENABLED="${VLLM_DOCKER_CONTROLLER_ENABLED:-false}"
+# 可选引擎按需启用（默认仅启用 mineru，减少 Worker 启动耗时与内存占用；设为 all 启用全部引擎）
+TIANSHU_ENABLED_ENGINES="${TIANSHU_ENABLED_ENGINES:-mineru}"
+# 日志单文件自动轮转阈值（字节，默认 100MB；0 表示不轮转）
+LOG_ROTATE_MAX_BYTES="${LOG_ROTATE_MAX_BYTES:-104857600}"
 
 # API Server 配置
 API_PORT_CONFIGURED="${API_PORT:+true}"
@@ -118,11 +123,14 @@ API_PORT_REQUESTED="$API_PORT"
 # MCP Server 配置
 MCP_PORT="${MCP_PORT:-8002}"
 
-# 前端配置
+# 前端配置（生产默认 static，由 API 直接托管 frontend/dist；传 --dev 或设 FRONTEND_MODE=dev 启动 Vite）
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
+FRONTEND_MODE="${FRONTEND_MODE:-static}"
+SERVE_STATIC_FRONTEND="${SERVE_STATIC_FRONTEND:-auto}"
+FRONTEND_DIST_DIR="${FRONTEND_DIST_DIR:-${PROJECT_ROOT}/frontend/dist}"
 
 # 路径配置 —— 按实例隔离(集群多实例共享 /share 时,各实例在 DATA_ROOT/<实例名>/ 下独立存放)
-DATA_ROOT="/share/wangjiong/databases/mineru_database"
+DATA_ROOT="${DATA_ROOT:-/share/wangjiong/databases/mineru_database}"
 # 生产数据目录必须稳定，不能随 Pod hostname 或调用方遗留的 INSTANCE_ID 漂移。
 # 如确需部署隔离环境，只允许通过专用变量显式覆盖。
 INSTANCE_ID="${TIANSHU_INSTANCE_ID:-mineru-runner-worker-0}"
@@ -130,10 +138,10 @@ export INSTANCE_ID
 INSTANCE_DATA_DIR="${DATA_ROOT}/${INSTANCE_ID}"         # 本实例的独立数据目录
 
 # 可写数据路径(按实例隔离)
-DATABASE_PATH="${INSTANCE_DATA_DIR}/mineru_tianshu.db"
-OUTPUT_PATH="${INSTANCE_DATA_DIR}/mineru_outputs"
-UPLOAD_PATH="${INSTANCE_DATA_DIR}/mineru_uploads"
-LOG_DIR="${INSTANCE_DATA_DIR}/mineru_logs"
+DATABASE_PATH="${DATABASE_PATH:-${INSTANCE_DATA_DIR}/mineru_tianshu.db}"
+OUTPUT_PATH="${OUTPUT_PATH:-${INSTANCE_DATA_DIR}/mineru_outputs}"
+UPLOAD_PATH="${UPLOAD_PATH:-${INSTANCE_DATA_DIR}/mineru_uploads}"
+LOG_DIR="${LOG_DIR:-${INSTANCE_DATA_DIR}/mineru_logs}"
 export INSTANCE_DATA_DIR DATABASE_PATH OUTPUT_PATH UPLOAD_PATH LOG_DIR
 RUNTIME_CONFIG_DIR="${RUNTIME_CONFIG_DIR:-${INSTANCE_DATA_DIR}/runtime_config}"
 MINERU_STORAGE_TOOLS="${MINERU_STORAGE_TOOLS:-/share/wangjiong/databases/mineru_database/catalog_tools}"
@@ -174,18 +182,18 @@ WORKER_RUNTIME_DIR="${WORKER_RUNTIME_DIR:-/tmp/mineru_tianshu/${INSTANCE_ID}}"
 SUPERVISED_WORKER_RESTART_TIMEOUT_SECONDS="${SUPERVISED_WORKER_RESTART_TIMEOUT_SECONDS:-600}"
 
 # Redis 队列配置
-REDIS_QUEUE_ENABLED="true"
-REDIS_HOST="localhost"
-REDIS_PORT="6379"
-REDIS_DB="0"
-REDIS_PASSWORD="redis123"
+REDIS_QUEUE_ENABLED="${REDIS_QUEUE_ENABLED:-true}"
+REDIS_HOST="${REDIS_HOST:-localhost}"
+REDIS_PORT="${REDIS_PORT:-6379}"
+REDIS_DB="${REDIS_DB:-0}"
+REDIS_PASSWORD="${REDIS_PASSWORD:-redis123}"
 REDIS_QUEUE_KEY="tianshu:task_queue:${INSTANCE_ID}"
 REDIS_PROCESSING_KEY="tianshu:processing:${INSTANCE_ID}"
 REDIS_CLAIM_MAINTENANCE_KEY="tianshu:claim_maintenance:${INSTANCE_ID}"
 REDIS_CLAIM_PAUSE_KEY="tianshu:claim_pause:${INSTANCE_ID}"
 export REDIS_QUEUE_ENABLED REDIS_HOST REDIS_PORT REDIS_DB REDIS_PASSWORD REDIS_QUEUE_KEY REDIS_PROCESSING_KEY REDIS_CLAIM_MAINTENANCE_KEY REDIS_CLAIM_PAUSE_KEY
 SQLITE_QUEUE_FALLBACK="${SQLITE_QUEUE_FALLBACK:-false}"
-REDIS_TASK_TIMEOUT="3600"
+REDIS_TASK_TIMEOUT="${REDIS_TASK_TIMEOUT:-3600}"
 
 # Redis 进程启动选项（由 start_redis 使用）
 REDIS_BIND="${REDIS_BIND:-127.0.0.1}"        # 监听地址（多机部署改 0.0.0.0）
@@ -229,6 +237,31 @@ log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 log_step()  { echo -e "\n${BLUE}━━━ $* ━━━${NC}\n"; }
+
+rotate_log_if_large() {
+    local log_file="$1" max_bytes="${LOG_ROTATE_MAX_BYTES:-104857600}" size ts
+    [ -f "$log_file" ] || return 0
+    case "$max_bytes" in ""|*[!0-9]*) return 0 ;; esac
+    [ "$max_bytes" -gt 0 ] || return 0
+    size="$(stat -c%s "$log_file" 2>/dev/null || echo 0)"
+    if [ "$size" -ge "$max_bytes" ]; then
+        ts="$(date '+%Y%m%d_%H%M%S')"
+        mv -f "$log_file" "${log_file}.${ts}" 2>/dev/null || true
+    fi
+}
+
+api_http_ready() {
+    local port="${1:-$API_PORT}"
+    if curl -fsS --max-time 5 "http://localhost:${port}/api/v1/healthz" >/dev/null 2>&1; then
+        return 0
+    fi
+    # 兼容尚未重启的旧版 API（/api/v1/healthz 返回 404 时回退探测 /docs；503 不回退）
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://localhost:${port}/api/v1/healthz" 2>/dev/null || true)" = "404" ]; then
+        curl -fsS --max-time 5 "http://localhost:${port}/docs" >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
 
 separator() {
     echo -e "${BLUE}══════════════════════════════════════════════════════════════${NC}"
@@ -909,6 +942,7 @@ start_vllm_instance() {
     local vllm_tmp_dir="${VLLM_TMP_ROOT}/npu${i}"
     local vllm_cache_dir="${VLLM_CACHE_ROOT}/npu${i}"
     mkdir -p "$triton_cache_dir" "$vllm_tmp_dir" "$vllm_cache_dir" || return 1
+    rotate_log_if_large "$log_file"
 
     nohup setsid bash -lc "
         [ -f '${ASCEND_SET_ENV}' ] && source '${ASCEND_SET_ENV}' >/dev/null 2>&1 || true
@@ -940,7 +974,7 @@ start_vllm_instance() {
             --max-num-batched-tokens ${max_num_batched_tokens} \
             --dtype float16 \
             --trust-remote-code
-    " > "$log_file" 2>&1 &
+    " >> "$log_file" 2>&1 &
 
     local pid=$!
     echo "$pid" > "$pid_file"
@@ -1159,29 +1193,31 @@ start_api() {
     local pid_file="${API_LOG_DIR}/api.pid" log_file="${API_LOG_DIR}/api.log" pid
     if [ -f "$pid_file" ] && api_process_matches "$(cat "$pid_file" 2>/dev/null)"; then
         log_info "API Server 已在运行 (PID: $(cat "$pid_file"))"
-        curl -fsS --max-time 5 "http://localhost:${API_PORT}/docs" >/dev/null 2>&1
+        api_http_ready "$API_PORT"
         return $?
     fi
     rm -f "$pid_file"
     if pid="$(find_owned_listener "$API_PORT" api_process_matches)"; then
         echo "$pid" > "$pid_file"
         log_warn "API Server PID 文件已修复，接管现有目标进程 (PID: $pid)"
-        curl -fsS --max-time 5 "http://localhost:${API_PORT}/docs" >/dev/null 2>&1
+        api_http_ready "$API_PORT"
         return $?
     fi
     if [ -n "$(port_listener_pids "$API_PORT")" ]; then
         log_error "端口 ${API_PORT} 已被非本实例 API 进程占用，拒绝启动"; return 1
     fi
     cd "$BACKEND_DIR" || return 1
+    rotate_log_if_large "$log_file"
     DATABASE_PATH="$DATABASE_PATH" OUTPUT_PATH="$OUTPUT_PATH" UPLOAD_PATH="$UPLOAD_PATH" API_PORT="$API_PORT" \
+    SERVE_STATIC_FRONTEND="$SERVE_STATIC_FRONTEND" FRONTEND_DIST_DIR="$FRONTEND_DIST_DIR" \
     JWT_EXPIRE_MINUTES="$JWT_EXPIRE_MINUTES" REDIS_QUEUE_ENABLED="$REDIS_QUEUE_ENABLED" REDIS_HOST="$REDIS_HOST" \
     REDIS_PORT="$REDIS_PORT" REDIS_DB="$REDIS_DB" REDIS_PASSWORD="$REDIS_PASSWORD" REDIS_QUEUE_KEY="$REDIS_QUEUE_KEY" \
     REDIS_PROCESSING_KEY="$REDIS_PROCESSING_KEY" REDIS_CLAIM_MAINTENANCE_KEY="$REDIS_CLAIM_MAINTENANCE_KEY" \
     REDIS_CLAIM_PAUSE_KEY="$REDIS_CLAIM_PAUSE_KEY" SQLITE_QUEUE_FALLBACK="$SQLITE_QUEUE_FALLBACK" \
-    REDIS_TASK_TIMEOUT="$REDIS_TASK_TIMEOUT" nohup setsid "$PYTHON_BIN" api_server.py > "$log_file" 2>&1 &
+    REDIS_TASK_TIMEOUT="$REDIS_TASK_TIMEOUT" nohup setsid "$PYTHON_BIN" api_server.py >> "$log_file" 2>&1 &
     pid=$!; echo "$pid" > "$pid_file"
     for _ in $(seq 1 30); do
-        if api_process_matches "$pid" && curl -fsS --max-time 5 "http://localhost:${API_PORT}/docs" >/dev/null 2>&1; then
+        if api_process_matches "$pid" && api_http_ready "$API_PORT"; then
             log_info "API Server 就绪 (PID: $pid, 端口 ${API_PORT})"; return 0
         fi
         # nohup/setsid may not have execed Python yet; readiness still requires full identity.
@@ -1208,7 +1244,7 @@ status_api() {
     local pid_file="${API_LOG_DIR}/api.pid" pid
     if [ -f "$pid_file" ] && api_process_matches "$(cat "$pid_file" 2>/dev/null)"; then
         pid="$(cat "$pid_file")"
-        if curl -fsS --max-time 5 "http://localhost:${API_PORT}/docs" >/dev/null 2>&1; then
+        if api_http_ready "$API_PORT"; then
             echo "  ✅ 运行中 (PID: ${pid}) - http://localhost:${API_PORT}/docs"; return 0
         fi
         echo "  ⚠️  目标进程存在但健康检查失败 (PID: ${pid})"; return 1
@@ -1240,13 +1276,14 @@ start_mcp() {
 
     cd "$BACKEND_DIR"
 
+    rotate_log_if_large "$log_file"
     INSTANCE_ID="$INSTANCE_ID" \
     DATABASE_PATH="$DATABASE_PATH" \
     OUTPUT_PATH="$OUTPUT_PATH" \
     API_BASE_URL="http://localhost:${API_PORT}" \
     MCP_PORT="$MCP_PORT" \
     MCP_HOST="0.0.0.0" \
-    nohup setsid ${PYTHON_BIN} mcp_server.py > "$log_file" 2>&1 &
+    nohup setsid ${PYTHON_BIN} mcp_server.py >> "$log_file" 2>&1 &
 
     local pid=$!
     echo "$pid" > "$pid_file"
@@ -1684,6 +1721,7 @@ start_worker_instance() {
 
     log_info "启动 Worker #${i}: Port=${port}, VLLM=${vllm_api_list}, hybrid_batch_ratio=${worker_hybrid_display}, max_concurrent_tasks=${worker_max_tasks}, config_revision=${worker_config_revision}"
     cd "$BACKEND_DIR"
+    rotate_log_if_large "$log_file"
 
     DATABASE_PATH="$DATABASE_PATH" \
     OUTPUT_PATH="$OUTPUT_PATH" \
@@ -1715,6 +1753,7 @@ start_worker_instance() {
     MINERU_INTER_OP_NUM_THREADS="$MINERU_INTER_OP_NUM_THREADS" \
     RUSTFS_ENABLED="$RUSTFS_ENABLED" \
     VLLM_DOCKER_CONTROLLER_ENABLED="$VLLM_DOCKER_CONTROLLER_ENABLED" \
+    TIANSHU_ENABLED_ENGINES="$TIANSHU_ENABLED_ENGINES" \
     MAX_CONCURRENT_TASKS="$worker_max_tasks" \
     "${worker_hybrid_env[@]}" nohup setsid ${PYTHON_BIN} litserve_worker.py \
         --accelerator "$WORKER_ACCELERATOR" \
@@ -1722,7 +1761,7 @@ start_worker_instance() {
         --workers-per-device 1 \
         --devices "$i" \
         --mineru-vllm-api-list "$vllm_api_list" \
-        > "$log_file" 2>&1 &
+        >> "$log_file" 2>&1 &
 
     local pid=$!
     echo "$pid" > "$pid_file"
@@ -2019,24 +2058,46 @@ start_watchdog() {
     rm -f "$pid_file"
 
     # 后台子 shell,每 60s 巡检:
-    #   1) Worker 单实例:只补齐缺失/僵尸/错误 cmdline 的具体实例
-    #   2) API 端口探活:失败时通过 tianshu.sh stop/start 走受控 PID 校验
+    #   1) Worker 单实例: 校验 PID/cmdline 与 HTTP /health（连续两次探活失败才拉起，避免瞬时抖动误杀）
+    #   2) API 端口探活: 动态读取 runtime_config/api-port，优先探测 /api/v1/healthz
     nohup setsid bash -c '
         TIANSHU_SCRIPT="'"${PROJECT_ROOT}"'/scripts/tianshu.sh"
         WORKER_LOG_DIR="'"${WORKER_LOG_DIR}"'"
         WORKER_RUNTIME_DIR="'"${WORKER_RUNTIME_DIR}"'"
+        RUNTIME_CONFIG_DIR="'"${RUNTIME_CONFIG_DIR}"'"
         WORKER_BASE_PORT='"${WORKER_BASE_PORT}"'
         ACTIVE_INDICES='"${MINERU_ACTIVE_INSTANCE_INDICES}"'
-        API_PORT='"${API_PORT}"'
+        DEFAULT_API_PORT='"${API_PORT}"'
         INTERVAL=60
         API_RESTART_COOLDOWN=300
         API_LAST_RESTART=0
+        declare -A WORKER_HTTP_FAILS=()
         proc_state() { awk '\''/^State:/ {print $2}'\'' "/proc/$1/status" 2>/dev/null; }
         proc_cmd() { tr '\''\0'\'' '\'' '\'' < "/proc/$1/cmdline" 2>/dev/null; }
+        current_api_port() {
+            local port_file="${RUNTIME_CONFIG_DIR}/api-port" req sel
+            if [ -f "$port_file" ]; then
+                read -r req sel _ < "$port_file" 2>/dev/null || true
+                case "$sel" in ""|*[!0-9]*) ;; *) echo "$sel"; return 0 ;; esac
+            fi
+            echo "$DEFAULT_API_PORT"
+        }
+        api_healthy() {
+            local port="$1"
+            if curl -fsS --max-time 10 "http://localhost:${port}/api/v1/healthz" > /dev/null 2>&1; then
+                return 0
+            fi
+            if [ "$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "http://localhost:${port}/api/v1/healthz" 2>/dev/null || true)" = "404" ]; then
+                curl -fsS --max-time 10 "http://localhost:${port}/docs" > /dev/null 2>&1
+                return $?
+            fi
+            return 1
+        }
         worker_ok() {
-            local idx="$1" port pid_file pid state cmd
+            local idx="$1" port pid_file pid state cmd fails
             port=$((WORKER_BASE_PORT + idx))
             if [ -f "$WORKER_RUNTIME_DIR/worker_${idx}.disabled" ] || [ -f "$WORKER_RUNTIME_DIR/worker_${idx}.drain" ]; then
+                WORKER_HTTP_FAILS["$idx"]=0
                 return 0
             fi
             pid_file="$WORKER_LOG_DIR/worker_${idx}.pid"
@@ -2048,25 +2109,34 @@ start_watchdog() {
             cmd=$(proc_cmd "$pid")
             printf "%s\n" "$cmd" | grep -Eq "python.*litserve_worker.py" || return 1
             printf "%s\n" "$cmd" | grep -Eq "(^|[[:space:]])--port[=[:space:]]${port}($|[[:space:]])" || return 1
+            if curl -fsS --max-time 5 "http://localhost:${port}/health" > /dev/null 2>&1; then
+                WORKER_HTTP_FAILS["$idx"]=0
+                return 0
+            fi
+            fails=$(( ${WORKER_HTTP_FAILS["$idx"]:-0} + 1 ))
+            WORKER_HTTP_FAILS["$idx"]=$fails
+            [ "$fails" -lt 2 ]
         }
         while true; do
             sleep "$INTERVAL"
             NOW=$(date +%s)
+            API_PORT="$(current_api_port)"
             TIANSHU_STORAGE_AUTORESTART=1 bash "$TIANSHU_SCRIPT" start storage >> "'"${log_file}"'" 2>&1
 
             for idx in $(printf "%s" "$ACTIVE_INDICES" | tr "," " "); do
                 if ! worker_ok "$idx"; then
-                    echo "[$(date "+%F %T")] watchdog: worker #$idx missing/stale, starting only this instance" >> "'"${log_file}"'"
+                    echo "[$(date "+%F %T")] watchdog: worker #$idx missing/unhealthy, starting only this instance" >> "'"${log_file}"'"
+                    WORKER_HTTP_FAILS["$idx"]=0
                     bash "$TIANSHU_SCRIPT" start worker "$idx" >> "'"${log_file}"'" 2>&1
                 fi
             done
 
-            if ! curl -fsS --max-time 10 "http://localhost:${API_PORT}/docs" > /dev/null 2>&1; then
+            if ! api_healthy "$API_PORT"; then
                 ELAPSED=$((NOW - API_LAST_RESTART))
                 if [ "$ELAPSED" -lt "$API_RESTART_COOLDOWN" ]; then
                     echo "[$(date "+%F %T")] watchdog: API restart cooldown (${ELAPSED}s/${API_RESTART_COOLDOWN}s), skip" >> "'"${log_file}"'"
                 else
-                    echo "[$(date "+%F %T")] watchdog: restarting API server via controlled lifecycle" >> "'"${log_file}"'"
+                    echo "[$(date "+%F %T")] watchdog: restarting API server (port ${API_PORT}) via controlled lifecycle" >> "'"${log_file}"'"
                     TIANSHU_SKIP_WATCHDOG_STOP=1 bash "$TIANSHU_SCRIPT" stop api >> "'"${log_file}"'" 2>&1
                     TIANSHU_SKIP_WATCHDOG_STOP=1 bash "$TIANSHU_SCRIPT" start api >> "'"${log_file}"'" 2>&1
                     API_LAST_RESTART=$NOW
@@ -2146,6 +2216,7 @@ start_scheduler() {
             ;;
     esac
 
+    rotate_log_if_large "$log_file"
     DATABASE_PATH="$DATABASE_PATH" \
     OUTPUT_PATH="$OUTPUT_PATH" \
     REDIS_QUEUE_ENABLED="$REDIS_QUEUE_ENABLED" \
@@ -2159,7 +2230,7 @@ start_scheduler() {
     REDIS_CLAIM_PAUSE_KEY="$REDIS_CLAIM_PAUSE_KEY" \
     SQLITE_QUEUE_FALLBACK="$SQLITE_QUEUE_FALLBACK" \
     REDIS_TASK_TIMEOUT="$REDIS_TASK_TIMEOUT" \
-    nohup setsid "$PYTHON_BIN" "${scheduler_args[@]}" > "$log_file" 2>&1 &
+    nohup setsid "$PYTHON_BIN" "${scheduler_args[@]}" >> "$log_file" 2>&1 &
 
     local pid=$!
     echo "$pid" > "$pid_file"
@@ -2207,9 +2278,22 @@ status_scheduler() {
 # ============================================================================
 
 start_frontend() {
-    log_step "启动 Frontend (端口 ${FRONTEND_PORT})"
+    local mode="${FRONTEND_MODE:-static}"
+    if [ "${1:-}" = "--dev" ]; then
+        mode="dev"
+    fi
+
+    if [ "$mode" != "dev" ] && [ "${SERVE_STATIC_FRONTEND:-auto}" != "false" ] && [ -f "${FRONTEND_DIST_DIR}/index.html" ]; then
+        log_step "Frontend 静态托管模式 (由 API Server 端口 ${API_PORT} 提供)"
+        log_info "静态构建目录: ${FRONTEND_DIST_DIR}"
+        log_info "无需单独启动 Vite 开发服务器；访问 http://localhost:${API_PORT}/ （如需开发热重载请使用 start frontend --dev）"
+        return 0
+    fi
+
+    log_step "启动 Frontend Dev Server (端口 ${FRONTEND_PORT})"
 
     local pid_file="${LOG_DIR}/frontend.pid"
+    local log_file="${LOG_DIR}/frontend.log"
 
     # 检查是否已运行
     if frontend_process_matches "$(cat "$pid_file" 2>/dev/null)"; then
@@ -2226,7 +2310,8 @@ start_frontend() {
     fi
 
     cd "$FRONTEND_DIR"
-    VITE_API_PORT="$API_PORT" VITE_API_PROXY_TARGET="http://localhost:${API_PORT}" nohup setsid npm run dev -- --port "$FRONTEND_PORT" --strictPort > "${LOG_DIR}/frontend.log" 2>&1 &
+    rotate_log_if_large "$log_file"
+    VITE_API_PORT="$API_PORT" VITE_API_PROXY_TARGET="http://localhost:${API_PORT}" nohup setsid npm run dev -- --port "$FRONTEND_PORT" --strictPort >> "$log_file" 2>&1 &
     local pid=$!
     echo "$pid" > "$pid_file"
     log_info "Frontend 启动中 (PID: $pid)..."
@@ -2235,7 +2320,7 @@ start_frontend() {
     if frontend_process_matches "$pid" && curl -fsS --max-time 5 "http://localhost:${FRONTEND_PORT}" >/dev/null; then
         log_info "Frontend 就绪 - http://localhost:${FRONTEND_PORT}"
     else
-        log_error "Frontend 启动失败，查看: ${LOG_DIR}/frontend.log"
+        log_error "Frontend 启动失败，查看: $log_file"
         return 1
     fi
 }
@@ -2272,17 +2357,28 @@ stop_frontend() {
 }
 
 status_frontend() {
-    echo -e "${CYAN}Frontend (端口 ${FRONTEND_PORT})${NC}"
     if find_owned_listener "$FRONTEND_PORT" frontend_process_matches >/dev/null && curl -fsS --max-time 5 "http://localhost:${FRONTEND_PORT}" > /dev/null 2>&1; then
+        echo -e "${CYAN}Frontend (Dev 端口 ${FRONTEND_PORT})${NC}"
         echo "  ✅ 运行中 - http://localhost:${FRONTEND_PORT}"
-    else
-        # vite 进程可能在但端口未就绪
-        if frontend_process_matches "$(cat "${LOG_DIR}/frontend.pid" 2>/dev/null)"; then
-            echo "  ⏳ 启动中"
-        else
-            echo "  ❌ 未运行"
-        fi
+        return 0
     fi
+    if [ "${FRONTEND_MODE:-static}" != "dev" ] && [ "${SERVE_STATIC_FRONTEND:-auto}" != "false" ] && [ -f "${FRONTEND_DIST_DIR}/index.html" ]; then
+        echo -e "${CYAN}Frontend (静态托管 - API 端口 ${API_PORT})${NC}"
+        if api_http_ready "$API_PORT"; then
+            echo "  ✅ 静态托管中 - http://localhost:${API_PORT}/ (${FRONTEND_DIST_DIR})"
+            return 0
+        fi
+        echo "  ⚠️  静态构建已就绪，等待 API Server 启动 (${FRONTEND_DIST_DIR})"
+        return 1
+    fi
+    echo -e "${CYAN}Frontend (端口 ${FRONTEND_PORT})${NC}"
+    # vite 进程可能在但端口未就绪
+    if frontend_process_matches "$(cat "${LOG_DIR}/frontend.pid" 2>/dev/null)"; then
+        echo "  ⏳ 启动中"
+    else
+        echo "  ❌ 未运行"
+    fi
+    return 1
 }
 
 # ============================================================================
@@ -2373,8 +2469,9 @@ restore_queue_if_needed() {
     done
     if [ -f "$DATABASE_PATH" ]; then
         log_info "从 SQLite 恢复本实例 Redis 队列，完成前不启动 Worker"
+        rotate_log_if_large "${LOG_DIR}/queue-recovery.log"
         "$PYTHON_BIN" "${SCRIPT_DIR}/reconcile_task_queue.py" --db "$DATABASE_PATH" --apply \
-            > "${LOG_DIR}/queue-recovery.log" 2>&1 || {
+            >> "${LOG_DIR}/queue-recovery.log" 2>&1 || {
             log_error "队列恢复失败: ${LOG_DIR}/queue-recovery.log"; return 1;
         }
         PYTHONPATH="$BACKEND_DIR${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c 'from redis_queue import get_redis_queue
@@ -2430,6 +2527,7 @@ start_parent_merge_reconciler() {
         return 0
     fi
     [ -f "$reconciler" ] || { log_error "缺少 $reconciler"; return 1; }
+    rotate_log_if_large "$log_file"
     DATABASE_PATH="$DATABASE_PATH" OUTPUT_PATH="$OUTPUT_PATH" \
     nohup setsid "$PYTHON_BIN" "$reconciler" \
         --apply --watch --report-json \
@@ -2437,7 +2535,7 @@ start_parent_merge_reconciler() {
         --stale-seconds "${PARENT_MERGE_STALE_SECONDS:-300}" \
         --max-attempts "${PARENT_MERGE_MAX_ATTEMPTS:-3}" \
         --child-retention-hours "${PARENT_CHILD_RETENTION_HOURS:-24}" \
-        > "$log_file" 2>&1 &
+        >> "$log_file" 2>&1 &
     local pid=$!
     echo "$pid" > "$pid_file"
     sleep 1
@@ -2631,8 +2729,11 @@ STATUS
 cmd_start() {
     local target="${1:-all}" instance_index="${2:-}" rc=0
     if [ -n "$instance_index" ]; then
-        case "$target" in worker|vllm|compute) selected_instance_indices "$instance_index" >/dev/null || return 1 ;;
-            *) log_error "$target 不接受实例编号"; return 1 ;; esac
+        case "$target" in
+            worker|vllm|compute) selected_instance_indices "$instance_index" >/dev/null || return 1 ;;
+            frontend) [ "$instance_index" = "--dev" ] || { log_error "frontend 仅接受 --dev 参数"; return 1; } ;;
+            *) log_error "$target 不接受实例编号"; return 1 ;;
+        esac
     fi
     if [ "$target" = storage ]; then start_storage; return $?; fi
     preflight_start "$target" || return 1
@@ -2656,7 +2757,7 @@ cmd_start() {
         watchdog) start_watchdog || rc=1 ;;
         scheduler) start_scheduler || rc=1 ;;
         reconciler) start_parent_merge_reconciler || rc=1 ;;
-        frontend) start_frontend || rc=1 ;;
+        frontend) start_frontend "$instance_index" || rc=1 ;;
         all)
             start_redis || return 1
             start_vllm || return 1
@@ -3152,9 +3253,152 @@ cmd_supervise() {
     return "$rc"
 }
 
+cmd_config() {
+    local subcmd="${1:-show}" flag="${2:-}" env_file="${RUNTIME_CONFIG_DIR}/tianshu.env"
+    case "$subcmd" in
+        show)
+            if [ "$flag" = "--json" ]; then
+                INSTANCE_ID="$INSTANCE_ID" PROJECT_ROOT="$PROJECT_ROOT" DATA_ROOT="$DATA_ROOT" \
+                INSTANCE_DATA_DIR="$INSTANCE_DATA_DIR" RUNTIME_CONFIG_DIR="$RUNTIME_CONFIG_DIR" \
+                DATABASE_PATH="$DATABASE_PATH" OUTPUT_PATH="$OUTPUT_PATH" UPLOAD_PATH="$UPLOAD_PATH" \
+                LOG_DIR="$LOG_DIR" MINERU_ACTIVE_INSTANCE_INDICES="$MINERU_ACTIVE_INSTANCE_INDICES" \
+                VLLM_MODEL_PATH="$VLLM_MODEL_PATH" VLLM_BASE_PORT="$VLLM_BASE_PORT" \
+                WORKER_BASE_PORT="$WORKER_BASE_PORT" API_PORT="$API_PORT" API_PORT_AUTO="$API_PORT_AUTO" \
+                MCP_PORT="$MCP_PORT" FRONTEND_MODE="$FRONTEND_MODE" FRONTEND_PORT="$FRONTEND_PORT" \
+                FRONTEND_DIST_DIR="$FRONTEND_DIST_DIR" REDIS_QUEUE_ENABLED="$REDIS_QUEUE_ENABLED" \
+                REDIS_HOST="$REDIS_HOST" REDIS_PORT="$REDIS_PORT" \
+                TIANSHU_ENABLED_ENGINES="$TIANSHU_ENABLED_ENGINES" \
+                LOG_ROTATE_MAX_BYTES="$LOG_ROTATE_MAX_BYTES" MINERU_PDF_LEDGER="${MINERU_PDF_LEDGER:-}" \
+                "$PYTHON_BIN" - <<'PY'
+import json, os
+print(json.dumps({
+    "instance_id": os.environ.get("INSTANCE_ID"),
+    "project_root": os.environ.get("PROJECT_ROOT"),
+    "data_root": os.environ.get("DATA_ROOT"),
+    "instance_data_dir": os.environ.get("INSTANCE_DATA_DIR"),
+    "runtime_config_dir": os.environ.get("RUNTIME_CONFIG_DIR"),
+    "tianshu_env_file": os.path.join(os.environ.get("RUNTIME_CONFIG_DIR", ""), "tianshu.env"),
+    "tianshu_env_exists": os.path.isfile(os.path.join(os.environ.get("RUNTIME_CONFIG_DIR", ""), "tianshu.env")),
+    "database_path": os.environ.get("DATABASE_PATH"),
+    "output_path": os.environ.get("OUTPUT_PATH"),
+    "upload_path": os.environ.get("UPLOAD_PATH"),
+    "log_dir": os.environ.get("LOG_DIR"),
+    "active_indices": os.environ.get("MINERU_ACTIVE_INSTANCE_INDICES"),
+    "vllm_model_path": os.environ.get("VLLM_MODEL_PATH"),
+    "vllm_base_port": int(os.environ.get("VLLM_BASE_PORT", "30025")),
+    "worker_base_port": int(os.environ.get("WORKER_BASE_PORT", "8101")),
+    "api_port": int(os.environ.get("API_PORT", "8000")),
+    "api_port_auto": os.environ.get("API_PORT_AUTO"),
+    "mcp_port": int(os.environ.get("MCP_PORT", "8002")),
+    "frontend_mode": os.environ.get("FRONTEND_MODE"),
+    "frontend_port": int(os.environ.get("FRONTEND_PORT", "3000")),
+    "frontend_dist_dir": os.environ.get("FRONTEND_DIST_DIR"),
+    "redis_enabled": os.environ.get("REDIS_QUEUE_ENABLED"),
+    "redis_host": os.environ.get("REDIS_HOST"),
+    "redis_port": int(os.environ.get("REDIS_PORT", "6379")),
+    "enabled_engines": os.environ.get("TIANSHU_ENABLED_ENGINES"),
+    "log_rotate_max_bytes": int(os.environ.get("LOG_ROTATE_MAX_BYTES", "104857600")),
+    "storage_enabled": bool(os.environ.get("MINERU_PDF_LEDGER")),
+}, ensure_ascii=False, indent=2))
+PY
+                return $?
+            fi
+            separator
+            echo -e "${CYAN}  MinerU Tianshu - 当前生效配置${NC}"
+            separator
+            echo "  INSTANCE_ID         : ${INSTANCE_ID}"
+            echo "  PROJECT_ROOT        : ${PROJECT_ROOT}"
+            echo "  DATA_ROOT           : ${DATA_ROOT}"
+            echo "  RUNTIME_CONFIG_DIR  : ${RUNTIME_CONFIG_DIR} (tianshu.env: $([ -f "$env_file" ] && echo present || echo absent))"
+            echo "  DATABASE_PATH       : ${DATABASE_PATH}"
+            echo "  ACTIVE_INDICES      : ${MINERU_ACTIVE_INSTANCE_INDICES} (vLLM=${VLLM_NUM_INSTANCES}, Worker=${WORKER_NUM_INSTANCES})"
+            echo "  PORTS               : API=${API_PORT} (auto=${API_PORT_AUTO}), Redis=${REDIS_PORT}, vLLM=${VLLM_BASE_PORT}+, Worker=${WORKER_BASE_PORT}+, MCP=${MCP_PORT}, Frontend=${FRONTEND_PORT} (${FRONTEND_MODE})"
+            echo "  FRONTEND_DIST_DIR   : ${FRONTEND_DIST_DIR} ($([ -f "${FRONTEND_DIST_DIR}/index.html" ] && echo ready || echo missing))"
+            echo "  VLLM_MODEL_PATH     : ${VLLM_MODEL_PATH}"
+            echo "  ENABLED_ENGINES     : ${TIANSHU_ENABLED_ENGINES}"
+            echo "  LOG_ROTATE_MAX_BYTES: ${LOG_ROTATE_MAX_BYTES}"
+            echo "  STORAGE_LEDGER      : ${MINERU_PDF_LEDGER:-disabled}"
+            separator
+            ;;
+        validate)
+            local errors=0
+            validate_active_instance_indices || errors=$((errors + 1))
+            [ -d "$PROJECT_ROOT" ] || { log_error "PROJECT_ROOT 不存在: $PROJECT_ROOT"; errors=$((errors + 1)); }
+            [ -x "$PYTHON_BIN" ] || { log_error "PYTHON_BIN 不可执行: $PYTHON_BIN"; errors=$((errors + 1)); }
+            if ! external_vllm_enabled; then
+                resolve_vllm_bin >/dev/null 2>&1 || { log_error "无法发现有效 VLLM_BIN"; errors=$((errors + 1)); }
+                [ -e "$VLLM_MODEL_PATH" ] || { log_error "VLLM_MODEL_PATH 不存在: $VLLM_MODEL_PATH"; errors=$((errors + 1)); }
+            fi
+            if [ "${FRONTEND_MODE:-static}" != "dev" ] && [ ! -f "${FRONTEND_DIST_DIR}/index.html" ]; then
+                log_warn "静态前端未构建: ${FRONTEND_DIST_DIR}/index.html（可在 frontend/ 执行 npm run build）"
+            fi
+            if [ "$errors" -eq 0 ]; then
+                log_info "配置校验通过 (instance=${INSTANCE_ID}, api_port=${API_PORT}, indices=${MINERU_ACTIVE_INSTANCE_INDICES})"
+                return 0
+            fi
+            log_error "配置校验失败: ${errors} 项错误"
+            return 1
+            ;;
+        *)
+            log_error "未知 config 子命令: $subcmd (可选: show [--json] | validate)"
+            return 1
+            ;;
+    esac
+}
+
 cmd_status() {
-    local mode="${1:-}" failed=0
-    if [ "$mode" = storage ]; then status_storage; return $?; fi
+    local arg1="${1:-}" arg2="${2:-}" strict=0 as_json=0 failed=0
+    if [ "$arg1" = storage ]; then status_storage; return $?; fi
+    for arg in "$arg1" "$arg2"; do
+        case "$arg" in
+            --strict) strict=1 ;;
+            --json) as_json=1 ;;
+            "") ;;
+            *) log_error "未知 status 参数: $arg (可选: --strict | --json | storage)"; return 1 ;;
+        esac
+    done
+
+    if [ "$as_json" -eq 1 ]; then
+        local redis_ok=0 vllm_ok=0 api_ok=0 mcp_ok=0 workers_ok=0 versions_ok=0
+        local watchdog_ok=0 scheduler_ok=0 reconciler_ok=0 frontend_ok=0 storage_ok=0
+        status_redis >/dev/null 2>&1 && redis_ok=1 || failed=1
+        status_vllm >/dev/null 2>&1 && vllm_ok=1 || failed=1
+        status_api >/dev/null 2>&1 && api_ok=1 || failed=1
+        status_mcp >/dev/null 2>&1 && mcp_ok=1 || true
+        status_workers >/dev/null 2>&1 && workers_ok=1 || failed=1
+        status_versions >/dev/null 2>&1 && versions_ok=1 || failed=1
+        status_watchdog >/dev/null 2>&1 && watchdog_ok=1 || failed=1
+        status_scheduler >/dev/null 2>&1 && scheduler_ok=1 || failed=1
+        status_parent_merge_reconciler >/dev/null 2>&1 && reconciler_ok=1 || failed=1
+        status_frontend >/dev/null 2>&1 && frontend_ok=1 || true
+        status_storage >/dev/null 2>&1 && storage_ok=1 || failed=1
+
+        INSTANCE_ID="$INSTANCE_ID" INSTANCE_DATA_DIR="$INSTANCE_DATA_DIR" \
+        MINERU_ACTIVE_INSTANCE_INDICES="$MINERU_ACTIVE_INSTANCE_INDICES" \
+        API_PORT="$API_PORT" FRONTEND_MODE="$FRONTEND_MODE" \
+        "$PYTHON_BIN" - "$redis_ok" "$vllm_ok" "$api_ok" "$mcp_ok" "$workers_ok" "$versions_ok" \
+            "$watchdog_ok" "$scheduler_ok" "$reconciler_ok" "$frontend_ok" "$storage_ok" "$failed" <<'PY'
+import json, os, sys
+vals = [v == "1" for v in sys.argv[1:12]]
+overall_ok = sys.argv[12] == "0"
+names = [
+    "redis", "vllm", "api", "mcp", "workers", "versions",
+    "watchdog", "scheduler", "reconciler", "frontend", "storage",
+]
+print(json.dumps({
+    "instance_id": os.environ.get("INSTANCE_ID"),
+    "data_dir": os.environ.get("INSTANCE_DATA_DIR"),
+    "active_indices": os.environ.get("MINERU_ACTIVE_INSTANCE_INDICES"),
+    "api_port": int(os.environ.get("API_PORT", "8000")),
+    "frontend_mode": os.environ.get("FRONTEND_MODE", "static"),
+    "overall_ok": overall_ok,
+    "services": dict(zip(names, vals)),
+}, ensure_ascii=False, indent=2))
+PY
+        [ "$strict" -eq 0 ] || [ "$failed" -eq 0 ]
+        return $?
+    fi
+
     separator
     echo -e "${CYAN}  MinerU Tianshu - 服务状态${NC}"
     separator
@@ -3175,11 +3419,11 @@ cmd_status() {
     echo ""
     separator
     echo -e "  日志目录: ${LOG_DIR}"
-    if [ "$mode" = "--strict" ]; then
+    if [ "$strict" -eq 1 ]; then
         [ "$failed" -eq 0 ] && echo "  严格检查: ✅ 核心服务全部就绪" || echo "  严格检查: ❌ 核心服务未全部就绪"
     fi
     separator
-    [ "$mode" != "--strict" ] || [ "$failed" -eq 0 ]
+    [ "$strict" -eq 0 ] || [ "$failed" -eq 0 ]
 }
 
 cmd_logs() {
@@ -3226,7 +3470,8 @@ MinerU Tianshu - 统一启动脚本
   stop [服务]    停止服务 (默认: all)
   restart        重启所有服务
   restart core [--force] 安全重启 API、0-3 Workers 和控制器（不动 Redis/vLLM/MCP/Frontend）
-  status [--strict] 查看状态；--strict 在核心服务异常时返回非零
+  status [--strict] [--json] 查看状态；--json 输出结构化 JSON，--strict 在核心服务异常时返回非零
+  config show|validate 查看生效配置（支持 --json）或校验环境依赖
   logs [服务]    实时查看日志 (默认: all)
   drain worker N 将指定 Worker 置为 drain 模式
   supervise      前台监督 control、指定 compute 或完整 node，适配容器 PID1
@@ -3304,8 +3549,9 @@ case "${1:-help}" in
     restart)  cmd_restart "$2" "$3" "$4" ;;
     drain)    cmd_drain "$2" "$3" ;;
     configure) cmd_configure "$2" "$3" "$4" "$5" "$6" "$7" ;;
+    config)   cmd_config "$2" "$3" ;;
     supervise) cmd_supervise "$2" "$3" ;;
-    status)   cmd_status "$2" ;;
+    status)   cmd_status "$2" "$3" ;;
     logs)     cmd_logs "$2" ;;
     test)     cmd_test ;;
     help|--help|-h) cmd_help ;;
