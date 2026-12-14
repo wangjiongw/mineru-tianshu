@@ -40,6 +40,8 @@ from auth.routes import router as auth_router
 from artifact_archive import create_task_artifact_archive
 from task_db import TaskDB, is_retryable_sqlite_busy
 from version_info import API_VERSION, RELEASE_VERSION, get_version_info
+from pdf_lifecycle import leased_file_response, revoke, runtime_status
+from result_lifecycle import request as request_result, read_lease as result_read_lease, revoke as revoke_result, output_response, runtime_status as result_runtime_status
 
 # ✅ [优化] 预注册 MIME 类型，防止精简环境识别失败导致浏览器强制下载
 mimetypes.add_type("application/pdf", ".pdf")
@@ -452,202 +454,212 @@ def get_task_status(
         if task.get("user_id") != current_user.user_id and not task.get("shared_read"):
             raise HTTPException(status_code=403, detail="Permission denied: You can only view your own tasks")
 
-    source_url = None
-    if task.get("file_path"):
-        try:
-            source_filename = Path(task["file_path"]).name
-            encoded_source_filename = quote(source_filename)
-            source_url = f"/api/v1/files/upload/{encoded_source_filename}"
-        except Exception as e:
-            logger.warning(f"Failed to generate source_url: {e}")
+    storage_info = request_result(task, activate=format != "status")
+    if storage_info and (format == "status" or storage_info['status'] not in ('archived', 'restored')):
+        payload = {"success": True, "task_id": task_id, "status": task['status'],
+                   "file_name": task.get('file_name'), "storage": storage_info, "data": None}
+        if format == 'status':
+            return payload
+        code = 503 if storage_info['status'] == 'error' or storage_info.get('error') else 202
+        return JSONResponse(status_code=code, content=payload, headers={'Retry-After': '3'})
+    with result_read_lease(task):
+        source_url = None
+        if task.get("file_path"):
+            try:
+                source_filename = Path(task["file_path"]).name
+                encoded_source_filename = quote(source_filename)
+                source_url = f"/api/v1/files/upload/{encoded_source_filename}"
+            except Exception as e:
+                logger.warning(f"Failed to generate source_url: {e}")
 
-    response = {
-        "success": True,
-        "task_id": task_id,
-        "status": task["status"],
-        "file_name": task["file_name"],
-        "source_url": source_url,
-        "backend": task["backend"],
-        "priority": task["priority"],
-        "error_message": task["error_message"],
-        "created_at": task["created_at"],
-        "started_at": task["started_at"],
-        "completed_at": task["completed_at"],
-        "user_id": task.get("user_id"),
-        "shared_read": task.get("shared_read"),
-    }
-
-    if not task.get("is_parent"):
-        response["worker_id"] = task.get("worker_id")
-        response["retry_count"] = task.get("retry_count")
-        response["result_path"] = task.get("result_path")
-
-    if task.get("is_parent"):
-        child_count = task.get("child_count", 0)
-        child_completed = task.get("child_completed", 0)
-        response["is_parent"] = True
-        response["subtask_progress"] = {
-            "total": child_count,
-            "completed": child_completed,
-            "percentage": round(child_completed / child_count * 100, 1) if child_count > 0 else 0,
+        response = {
+            "success": True,
+            "storage": storage_info,
+            "task_id": task_id,
+            "status": task["status"],
+            "file_name": task["file_name"],
+            "source_url": source_url,
+            "backend": task["backend"],
+            "priority": task["priority"],
+            "error_message": task["error_message"],
+            "created_at": task["created_at"],
+            "started_at": task["started_at"],
+            "completed_at": task["completed_at"],
+            "user_id": task.get("user_id"),
+            "shared_read": task.get("shared_read"),
         }
-        try:
-            children = [] if format == "status" else db.get_child_tasks(task_id)
-            if children:
-                response["subtasks"] = [
-                    {
-                        "task_id": child["task_id"],
-                        "status": child["status"],
-                        "chunk_info": json.loads(child.get("options", "{}")).get("chunk_info"),
-                        "error_message": child.get("error_message"),
-                    }
-                    for child in children
-                ]
-        except Exception:
-            pass
-        if task.get("status") == "completed" and task.get("result_path") not in (None, "", "CLEARED"):
-            manifest_path = Path(task["result_path"]) / "merge_manifest.json"
-            if manifest_path.is_file():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    response["merge"] = {
-                        "validation": manifest.get("validation"),
-                        "totals": manifest.get("totals"),
-                        "processed_start_page": manifest.get("source", {}).get("processed_start_page"),
-                        "processed_end_page": manifest.get("source", {}).get("processed_end_page"),
-                    }
-                except Exception as exc:
-                    logger.warning(f"Failed to read merge manifest for {task_id}: {exc}")
 
-    if format == "status":
-        return response
+        if not task.get("is_parent"):
+            response["worker_id"] = task.get("worker_id")
+            response["retry_count"] = task.get("retry_count")
+            response["result_path"] = task.get("result_path")
 
-    if task["status"] == "completed":
-        if not task["result_path"] or task["result_path"] == "CLEARED":
-            response["data"] = None
-            response["message"] = "Task completed but result files have been cleaned up"
+        if task.get("is_parent"):
+            child_count = task.get("child_count", 0)
+            child_completed = task.get("child_completed", 0)
+            response["is_parent"] = True
+            response["subtask_progress"] = {
+                "total": child_count,
+                "completed": child_completed,
+                "percentage": round(child_completed / child_count * 100, 1) if child_count > 0 else 0,
+            }
+            try:
+                children = [] if format == "status" else db.get_child_tasks(task_id)
+                if children:
+                    response["subtasks"] = [
+                        {
+                            "task_id": child["task_id"],
+                            "status": child["status"],
+                            "chunk_info": json.loads(child.get("options", "{}")).get("chunk_info"),
+                            "error_message": child.get("error_message"),
+                        }
+                        for child in children
+                    ]
+            except Exception:
+                pass
+            if task.get("status") == "completed" and task.get("result_path") not in (None, "", "CLEARED"):
+                manifest_path = Path(task["result_path"]) / "merge_manifest.json"
+                if manifest_path.is_file():
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        response["merge"] = {
+                            "validation": manifest.get("validation"),
+                            "totals": manifest.get("totals"),
+                            "processed_start_page": manifest.get("source", {}).get("processed_start_page"),
+                            "processed_end_page": manifest.get("source", {}).get("processed_end_page"),
+                        }
+                    except Exception as exc:
+                        logger.warning(f"Failed to read merge manifest for {task_id}: {exc}")
+
+        if format == "status":
             return response
 
-        result_dir = Path(task["result_path"])
-        if result_dir.exists():
-            md_files = sorted(
-                result_dir.rglob("*.md"),
-                key=lambda f: (f.parent != result_dir, f.name != "result.md", str(f)),
-            )
-            json_files = sorted(
-                (
-                    f
-                    for f in result_dir.rglob("*.json")
-                    if not f.parent.name.startswith("page_")
-                    and (
-                        f.name in ["content.json", "content_list.json", "result.json", "mineru_model.json"]
-                        or "_content_list.json" in f.name
-                    )
-                ),
-                key=lambda f: (f.parent != result_dir, f.name != "result.json", str(f)),
-            )
-            root_model_file = result_dir / "mineru_model.json"
-            mineru_model_file = (
-                root_model_file
-                if root_model_file.is_file()
-                else next((f for f in json_files if f.name == "mineru_model.json"), None)
-            )
+        if task["status"] == "completed":
+            if not task["result_path"] or task["result_path"] == "CLEARED":
+                response["data"] = None
+                response["message"] = "Task completed but result files have been cleaned up"
+                return response
 
-            if md_files or json_files:
-                try:
-                    response["data"] = {}
-                    response["data"]["json_available"] = len(json_files) > 0
+            result_dir = Path(task["result_path"])
+            if result_dir.exists():
+                md_files = sorted(
+                    result_dir.rglob("*.md"),
+                    key=lambda f: (f.parent != result_dir, f.name != "result.md", str(f)),
+                )
+                json_files = sorted(
+                    (
+                        f
+                        for f in result_dir.rglob("*.json")
+                        if not f.parent.name.startswith("page_")
+                        and (
+                            f.name in ["content.json", "content_list.json", "result.json", "mineru_model.json"]
+                            or "_content_list.json" in f.name
+                        )
+                    ),
+                    key=lambda f: (f.parent != result_dir, f.name != "result.json", str(f)),
+                )
+                root_model_file = result_dir / "mineru_model.json"
+                mineru_model_file = (
+                    root_model_file
+                    if root_model_file.is_file()
+                    else next((f for f in json_files if f.name == "mineru_model.json"), None)
+                )
 
-                    pdf_files = list(result_dir.rglob("*.pdf"))
-                    preview_pdf = next(
-                        (pdf for pdf in sorted(result_dir.glob("*.pdf")) if not pdf.name.startswith("page_")),
-                        None,
-                    )
-                    for pdf in pdf_files:
+                if md_files or json_files:
+                    try:
+                        response["data"] = {}
+                        response["data"]["json_available"] = len(json_files) > 0
+
+                        pdf_files = list(result_dir.rglob("*.pdf"))
+                        preview_pdf = next(
+                            (pdf for pdf in sorted(result_dir.glob("*.pdf")) if not pdf.name.startswith("page_")),
+                            None,
+                        )
+                        for pdf in pdf_files:
+                            if preview_pdf:
+                                break
+                            if "_layout.pdf" in pdf.name:
+                                preview_pdf = pdf
+                                break
+                        if not preview_pdf:
+                            for pdf in pdf_files:
+                                if "_span.pdf" in pdf.name:
+                                    preview_pdf = pdf
+                                    break
+                        if not preview_pdf:
+                            for pdf in pdf_files:
+                                if not pdf.name.startswith("page_"):
+                                    preview_pdf = pdf
+                                    break
+
                         if preview_pdf:
-                            break
-                        if "_layout.pdf" in pdf.name:
-                            preview_pdf = pdf
-                            break
-                    if not preview_pdf:
-                        for pdf in pdf_files:
-                            if "_span.pdf" in pdf.name:
-                                preview_pdf = pdf
-                                break
-                    if not preview_pdf:
-                        for pdf in pdf_files:
-                            if not pdf.name.startswith("page_"):
-                                preview_pdf = pdf
-                                break
-
-                    if preview_pdf:
-                        try:
-                            rel_path = preview_pdf.relative_to(OUTPUT_DIR)
-                            encoded_path = quote(str(rel_path).replace("\\", "/"), safe="/")
-                            response["data"]["pdf_path"] = encoded_path
-                        except ValueError:
-                            pass
-
-                    if format in ["markdown", "both"] and md_files:
-                        root_markdown = result_dir / "result.md"
-                        md_file = (
-                            root_markdown
-                            if root_markdown.is_file()
-                            else next(
-                                (f for f in md_files if f.name == "result.md"),
-                                max(md_files, key=lambda f: f.stat().st_size),
-                            )
-                        )
-                        image_dir = md_file.parent / "images"
-                        with open(md_file, "r", encoding="utf-8") as f:
-                            md_content = f.read()
-
-                        if image_dir.exists() and ("http://" not in md_content and "https://" not in md_content):
-                            md_content = process_markdown_images_legacy(md_content, image_dir, task["result_path"])
-
-                        response["data"]["markdown_file"] = md_file.name
-                        response["data"]["content"] = md_content
-                        response["data"]["has_images"] = image_dir.exists()
-
-                    if format in ["json", "both"] and json_files:
-                        import json as json_lib
-
-                        root_result_json = result_dir / "result.json"
-                        root_content_list = result_dir / "content_list.json"
-                        json_file = (
-                            root_result_json
-                            if root_result_json.is_file()
-                            else root_content_list
-                            if root_content_list.is_file()
-                            else json_files[0]
-                        )
-                        try:
-                            with open(json_file, "r", encoding="utf-8") as f:
-                                json_content = json_lib.load(f)
-                            response["data"]["json_file"] = json_file.name
-                            response["data"]["json_content"] = json_content
-                        except Exception:
-                            pass
-
-                        if mineru_model_file:
                             try:
-                                with open(mineru_model_file, "r", encoding="utf-8") as f:
-                                    response["data"]["mineru_model_content"] = json_lib.load(f)
+                                rel_path = preview_pdf.relative_to(OUTPUT_DIR)
+                                encoded_path = quote(str(rel_path).replace("\\", "/"), safe="/")
+                                response["data"]["pdf_path"] = encoded_path
+                            except ValueError:
+                                pass
+
+                        if format in ["markdown", "both"] and md_files:
+                            root_markdown = result_dir / "result.md"
+                            md_file = (
+                                root_markdown
+                                if root_markdown.is_file()
+                                else next(
+                                    (f for f in md_files if f.name == "result.md"),
+                                    max(md_files, key=lambda f: f.stat().st_size),
+                                )
+                            )
+                            image_dir = md_file.parent / "images"
+                            with open(md_file, "r", encoding="utf-8") as f:
+                                md_content = f.read()
+
+                            if image_dir.exists() and ("http://" not in md_content and "https://" not in md_content):
+                                md_content = process_markdown_images_legacy(md_content, image_dir, task["result_path"])
+
+                            response["data"]["markdown_file"] = md_file.name
+                            response["data"]["content"] = md_content
+                            response["data"]["has_images"] = image_dir.exists()
+
+                        if format in ["json", "both"] and json_files:
+                            import json as json_lib
+
+                            root_result_json = result_dir / "result.json"
+                            root_content_list = result_dir / "content_list.json"
+                            json_file = (
+                                root_result_json
+                                if root_result_json.is_file()
+                                else root_content_list
+                                if root_content_list.is_file()
+                                else json_files[0]
+                            )
+                            try:
+                                with open(json_file, "r", encoding="utf-8") as f:
+                                    json_content = json_lib.load(f)
+                                response["data"]["json_file"] = json_file.name
+                                response["data"]["json_content"] = json_content
                             except Exception:
                                 pass
-                    elif format == "json" and not json_files:
-                        response["data"]["message"] = "JSON format not available for this backend"
 
-                    if not response["data"]:
+                            if mineru_model_file:
+                                try:
+                                    with open(mineru_model_file, "r", encoding="utf-8") as f:
+                                        response["data"]["mineru_model_content"] = json_lib.load(f)
+                                except Exception:
+                                    pass
+                        elif format == "json" and not json_files:
+                            response["data"]["message"] = "JSON format not available for this backend"
+
+                        if not response["data"]:
+                            response["data"] = None
+
+                    except Exception as e:
+                        logger.error(f"❌ Failed to read content: {e}")
                         response["data"] = None
+            else:
+                logger.error(f"❌ Result directory does not exist: {result_dir}")
 
-                except Exception as e:
-                    logger.error(f"❌ Failed to read content: {e}")
-                    response["data"] = None
-        else:
-            logger.error(f"❌ Result directory does not exist: {result_dir}")
-
-    return response
+        return response
 
 
 @router.get("/tasks/{task_id}/download", tags=["任务管理"])
@@ -675,21 +687,25 @@ def download_task_artifacts(
         )
     if profile not in {"all", "canonical"}:
         raise HTTPException(status_code=422, detail="profile must be all or canonical")
-    try:
-        path, name = create_task_artifact_archive(
-            Path(result_path),
-            task_id,
-            task.get("file_name"),
-            profile=profile,
+    storage_info = request_result(task)
+    if storage_info and storage_info['status'] not in ('archived', 'restored'):
+        raise HTTPException(503, detail={'storage': storage_info}, headers={'Retry-After': '3'})
+    with result_read_lease(task):
+        try:
+            path, name = create_task_artifact_archive(
+                Path(result_path),
+                task_id,
+                task.get("file_name"),
+                profile=profile,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            str(path),
+            media_type="application/zip",
+            filename=name,
+            background=BackgroundTask(path.unlink, missing_ok=True),
         )
-    except (FileNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return FileResponse(
-        str(path),
-        media_type="application/zip",
-        filename=name,
-        background=BackgroundTask(path.unlink, missing_ok=True),
-    )
 
 
 # ========================================================================
@@ -715,6 +731,8 @@ def delete_task(task_id: str, current_user: User = Depends(get_current_active_us
         if task.get("user_id") != current_user.user_id:
             raise HTTPException(status_code=403, detail="Permission denied: You can only delete your own tasks")
 
+    revoke_result(task)
+
     # 1. 物理删除 Output 文件夹
     output_dir = OUTPUT_DIR / task_id
     if output_dir.exists():
@@ -723,6 +741,7 @@ def delete_task(task_id: str, current_user: User = Depends(get_current_active_us
     # 2. 物理删除 Upload 的源文件
     if task.get("file_path"):
         file_path = Path(task["file_path"])
+        revoke(file_path)
         if file_path.exists():
             try:
                 file_path.unlink()
@@ -744,7 +763,7 @@ def clear_failed_tasks_endpoint(current_user: User = Depends(require_permission(
     """
     with db.get_cursor() as cursor:
         # 获取所有失败的任务信息
-        cursor.execute("SELECT task_id, file_path FROM tasks WHERE status = 'failed'")
+        cursor.execute("SELECT task_id, file_path, result_path FROM tasks WHERE status = 'failed'")
         failed_tasks = [dict(row) for row in cursor.fetchall()]
 
         deleted_count = 0
@@ -752,12 +771,16 @@ def clear_failed_tasks_endpoint(current_user: User = Depends(require_permission(
             t_id = task.get("task_id")
             f_path = task.get("file_path")
 
+            revoke_result(task)
+
             # 删除 Output 文件夹
             output_dir = OUTPUT_DIR / t_id
             if output_dir.exists():
                 shutil.rmtree(output_dir, ignore_errors=True)
 
             # 删除上传的源文件
+            if f_path:
+                revoke(f_path)
             if f_path and Path(f_path).exists():
                 try:
                     Path(f_path).unlink()
@@ -823,6 +846,7 @@ def retry_task(task_id: str, current_user: User = Depends(get_current_active_use
             },
         )
 
+    revoke_result(task)
     output_dir = OUTPUT_DIR / task_id
     if retry_info.get("requeued_task_ids") and output_dir.exists():
         try:
@@ -888,6 +912,7 @@ def clear_task_cache_endpoint(task_id: str, current_user: User = Depends(get_cur
         if task.get("user_id") != current_user.user_id:
             raise HTTPException(status_code=403, detail="Permission denied")
 
+    revoke_result(task)
     output_dir = OUTPUT_DIR / task_id
     if output_dir.exists():
         try:
@@ -1108,7 +1133,7 @@ def list_engines():
 @router.get("/version", tags=["系统信息"])
 def version_info():
     """Public deployment fingerprint for client compatibility checks."""
-    return get_version_info()
+    return {**get_version_info(), "pdf_storage": runtime_status(), "result_storage": result_runtime_status()}
 
 
 @router.get("/health", tags=["系统信息"])
@@ -1137,7 +1162,7 @@ def serve_output_file(file_path: str):
 
         logger.debug(f"📥 Serving output file: {full_path}")
 
-        if not full_path.is_relative_to(OUTPUT_DIR.resolve()) or not full_path.is_file():
+        if not full_path.is_relative_to(OUTPUT_DIR.resolve()):
             logger.warning(f"❌ Access denied or file not found: {full_path}")
             raise HTTPException(status_code=404, detail="File not found or access denied")
 
@@ -1146,8 +1171,10 @@ def serve_output_file(file_path: str):
 
         headers = {"Content-Disposition": f"inline; filename*=utf-8''{quote(full_path.name)}"}
 
-        return FileResponse(path=str(full_path), media_type=media_type, headers=headers)
+        return output_response(full_path, media_type=media_type, headers=headers)
 
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
     except HTTPException:
         raise
     except Exception as e:
@@ -1164,7 +1191,7 @@ def serve_upload_file(file_path: str):
 
         logger.debug(f"📥 Serving upload file: {full_path}")
 
-        if not full_path.is_relative_to(UPLOAD_DIR.resolve()) or not full_path.is_file():
+        if not full_path.is_relative_to(UPLOAD_DIR.resolve()):
             logger.warning(f"❌ Access denied or file not found: {full_path}")
             raise HTTPException(status_code=404, detail="File not found or access denied")
 
@@ -1173,8 +1200,10 @@ def serve_upload_file(file_path: str):
 
         headers = {"Content-Disposition": f"inline; filename*=utf-8''{quote(full_path.name)}"}
 
-        return FileResponse(path=str(full_path), media_type=media_type, headers=headers)
+        return leased_file_response(full_path, media_type=media_type, headers=headers)
 
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
     except HTTPException:
         raise
     except Exception as e:

@@ -76,11 +76,18 @@ def test_api_root_version_and_health_use_same_fingerprint(monkeypatch, tmp_path)
         def get_queue_stats():
             return {"pending": 0}
 
+        @staticmethod
+        def storage_health():
+            return {"journal_mode": "delete"}
+
     monkeypatch.setattr(api_server, "get_version_info", lambda: expected)
     monkeypatch.setattr(api_server, "db", FakeDB())
 
     root = asyncio.run(api_server.root())
-    assert api_server.version_info() == expected
+    version_payload = api_server.version_info()
+    assert {key: version_payload[key] for key in expected} == expected
+    assert version_payload["pdf_storage"] == api_server.runtime_status()
+    assert version_payload["result_storage"] == api_server.result_runtime_status()
     assert root["build"] == expected
     assert api_server.health_check()["version"] == expected
     assert api_server.app.version == "2.1.0"

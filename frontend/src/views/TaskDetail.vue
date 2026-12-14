@@ -42,6 +42,10 @@
       </div>
     </div>
 
+    <div v-if="task?.storage && ['evicted', 'restoring', 'evicting'].includes(task.storage.status)" role="status" class="card mx-1 p-4 mb-4 text-blue-800">
+      正在恢复解析结果：{{ task.storage.files_done || 0 }} / {{ task.storage.files_total || 0 }} 个文件。完成后自动显示。
+      <span v-if="task.storage.error">暂时无法恢复，将自动重试。</span>
+    </div>
     <div v-if="loading && !task" class="flex-1 flex items-center justify-center"><LoadingSpinner size="lg" text="加载中..." /></div>
     <div v-else-if="error" class="card bg-red-50 border-red-200 mx-1 p-4 mb-4"><div class="flex items-center text-red-800"><AlertCircle class="w-6 h-6 mr-3" /> {{ error }}</div></div>
 
@@ -273,12 +277,20 @@ const handleMarkdownBlockClick = (block: any) => {
 
 const setMode = (mode: 'split' | 'single') => { layoutMode.value = mode }
 let stopPolling: (() => void) | null = null
+let restorationTimer: ReturnType<typeof setTimeout> | null = null
+let disposed = false
 
 async function refreshTask() {
   loading.value = true; error.value = '';
   try { await taskStore.fetchTaskStatus(taskId.value, false, 'both') } 
   catch (err: any) { error.value = err.message || t('task.loadFailed') } 
-  finally { loading.value = false }
+  finally {
+    loading.value = false
+    if (restorationTimer) clearTimeout(restorationTimer)
+    if (!disposed && task.value?.storage && ['evicted', 'restoring', 'evicting'].includes(task.value.storage.status)) {
+      restorationTimer = setTimeout(refreshTask, 3000)
+    }
+  }
 }
 
 function startPolling() {
@@ -350,7 +362,7 @@ onMounted(async () => {
   await refreshTask()
   if (task.value && ['pending', 'processing'].includes(task.value.status)) startPolling()
 })
-onUnmounted(() => { if (stopPolling) stopPolling() })
+onUnmounted(() => { disposed = true; if (stopPolling) stopPolling(); if (restorationTimer) clearTimeout(restorationTimer) })
 </script>
 
 <style scoped>

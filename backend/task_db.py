@@ -30,6 +30,8 @@ from contextlib import contextmanager
 from typing import Optional, List, Dict
 from pathlib import Path
 from loguru import logger
+from pdf_lifecycle import child_input_leases
+from result_lifecycle import revoke as revoke_result
 
 # 导入 Redis 队列（可选）
 try:
@@ -1022,6 +1024,7 @@ class TaskDB:
     def _delete_task_files(self, task_row):
         """辅助方法：安全删除任务的源文件和结果目录"""
         task_id = task_row["task_id"]
+        revoke_result(dict(task_row))
 
         # 1. 删除上传的源文件
         if task_row["file_path"]:
@@ -2064,6 +2067,7 @@ class TaskDB:
             "enqueue_failed_task_ids": enqueue_failed_task_ids,
         }
 
+    @child_input_leases
     def requeue_completed_parent_children(self, parent_task_id: str) -> Dict:
         """Reparse every child of an explicitly selected completed split parent."""
         with self.get_cursor() as cursor:

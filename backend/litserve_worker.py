@@ -87,6 +87,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from task_db import TaskDB
 from version_info import get_version_info
 from parent_merge import build_completion_payload, count_result_pages, merge_parent_task_results
+from pdf_lifecycle import input_task_lease
 from utils import parse_list_arg
 import importlib.util
 
@@ -593,6 +594,7 @@ class MinerUWorkerAPI(ls.LitAPI):
                 logger.error(f"❌ Worker loop error: {e}")
                 time.sleep(self.poll_interval)
 
+    @input_task_lease
     def _process_task(self, task: dict):
         """处理任务"""
         task_id = task["task_id"]

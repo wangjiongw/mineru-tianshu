@@ -250,7 +250,17 @@ export interface SubmitTaskRequest {
 }
 
 // 任务信息
+export interface TaskStorage {
+  status: 'archived' | 'evicted' | 'restoring' | 'restored' | 'evicting' | 'error'
+  parse_id?: string
+  files_done?: number
+  files_total?: number
+  bytes_done?: number
+  error?: string | null
+}
+
 export interface Task {
+  storage?: TaskStorage | null
   task_id: string
   file_name: string
   status: TaskStatus

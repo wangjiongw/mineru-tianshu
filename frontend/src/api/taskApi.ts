@@ -94,17 +94,26 @@ export async function getTaskStatus(
   const response = await apiClient.get<TaskStatusResponse>(
     `/api/v1/tasks/${taskId}`,
     {
+      validateStatus: status => status < 300 || status === 503,
       params: {
         upload_images: uploadImages,
         format: format
       },
     }
   )
+  if (response.status === 503 && !response.data.storage) throw new Error('结果服务暂不可用')
   return response.data
 }
 
 /** 下载任务的全部标准结果和解析中间产物 */
 export async function downloadTaskArtifacts(taskId: string): Promise<{ blob: Blob; fileName: string }> {
+  // Wait for the complete pinned result version before requesting its ZIP.
+  while (true) {
+    const task = await getTaskStatus(taskId, false, 'markdown')
+    if (!task.storage || ['archived', 'restored'].includes(task.storage.status)) break
+    if (task.storage.error || task.storage.status === 'error') throw new Error(task.storage.error || '解析结果恢复失败，请稍后重试')
+    await new Promise(resolve => setTimeout(resolve, 3000))
+  }
   const response = await apiClient.get<Blob>('/api/v1/tasks/' + taskId + '/download', { responseType: 'blob', timeout: 0 })
   const disposition = response.headers['content-disposition'] || ''
   const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]

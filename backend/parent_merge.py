@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote, urlsplit
 
+from result_lifecycle import child_result_leases, revoke as revoke_result
+
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg"}
 
@@ -645,6 +647,7 @@ def _promote_staging(staging_dir: Path, parent_out: Path) -> None:
             shutil.rmtree(backup, ignore_errors=True)
 
 
+@child_result_leases
 def build_parent_task_artifacts(
     *,
     parent_task: dict,
@@ -875,6 +878,7 @@ def merge_parent_task_results(
 
 def cleanup_completed_child_files(children: list[dict]) -> None:
     for child in children:
+        revoke_result(child)
         if child.get("status") != "completed":
             continue
         try:
