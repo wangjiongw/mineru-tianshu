@@ -520,36 +520,156 @@ class TaskScheduler:
 
         return stats
 
-    async def check_worker_health(self, session: aiohttp.ClientSession):
-        """
-        检查 worker 健康状态
-        """
+    @staticmethod
+    def _normalize_vllm_health_url(endpoint: str) -> str:
+        base = str(endpoint).strip().rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        if base.endswith("/health"):
+            return base
+        return f"{base}/health"
+
+    def _worker_probe_urls(self, worker: dict) -> tuple[str, str]:
+        if worker.get("health_url"):
+            health_url = str(worker["health_url"]).strip()
+            predict_url = health_url.replace("/health", "/predict") if "/health" in health_url else health_url
+            return health_url, predict_url
+        port = worker.get("port")
+        if port:
+            host = str(worker.get("host") or "localhost").strip() or "localhost"
+            return f"http://{host}:{int(port)}/health", f"http://{host}:{int(port)}/predict"
+        return self.litserve_url.replace("/predict", "/health"), self.litserve_url
+
+    async def _probe_endpoint_health(
+        self,
+        session: aiohttp.ClientSession,
+        health_url: str,
+        fallback_predict_url: str = None,
+    ) -> dict:
         try:
-            # 使用 /health 端点通常比 /predict 更轻量
-            health_url = self.litserve_url.replace("/predict", "/health")
             async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 200:
                     try:
-                        return await resp.json()
+                        detail = await resp.json()
                     except Exception:
-                        return {"status": "ok", "raw": await resp.text()}
-                else:
-                    # 如果 /health 不存在，尝试 POST /predict
+                        detail = {"status": "ok", "raw": await resp.text()}
+                    return {"url": health_url, "healthy": True, "status_code": 200, "detail": detail}
+                if fallback_predict_url:
                     async with session.post(
-                        self.litserve_url, json={"action": "health"}, timeout=aiohttp.ClientTimeout(total=10)
+                        fallback_predict_url,
+                        json={"action": "health"},
+                        timeout=aiohttp.ClientTimeout(total=10),
                     ) as predict_resp:
                         if predict_resp.status == 200:
-                            return await predict_resp.json()
-                        else:
-                            logger.error(f"Health check failed with status {predict_resp.status}")
-                            return None
-
+                            try:
+                                detail = await predict_resp.json()
+                            except Exception:
+                                detail = {"status": "ok", "raw": await predict_resp.text()}
+                            return {
+                                "url": fallback_predict_url,
+                                "healthy": True,
+                                "status_code": 200,
+                                "detail": detail,
+                            }
+                        return {
+                            "url": fallback_predict_url,
+                            "healthy": False,
+                            "status_code": predict_resp.status,
+                        }
+                return {"url": health_url, "healthy": False, "status_code": resp.status}
         except asyncio.TimeoutError:
-            logger.warning("Health check timeout")
-            return None
+            logger.warning(f"Health check timeout: {health_url}")
+            return {"url": health_url, "healthy": False, "error": "timeout"}
         except Exception as e:
-            logger.error(f"Health check error: {e}")
+            logger.error(f"Health check error for {health_url}: {e}")
+            return {"url": health_url, "healthy": False, "error": str(e)}
+
+    async def check_worker_health(self, session: aiohttp.ClientSession):
+        """
+        检查所有已注册 Worker 及其关联 vLLM /health 端点健康状态；
+        若 Redis 中无已注册 Worker，则回退探测 self.litserve_url。
+        """
+        registered_workers = []
+        try:
+            from redis_queue import get_redis_queue
+
+            redis_queue = get_redis_queue()
+            if redis_queue and hasattr(redis_queue, "list_worker_statuses"):
+                registered_workers = redis_queue.list_worker_statuses() or []
+        except Exception as exc:
+            logger.debug(f"Redis worker registry unavailable for health check: {exc}")
+
+        if not registered_workers:
+            health_url = self.litserve_url.replace("/predict", "/health")
+            probe = await self._probe_endpoint_health(session, health_url, fallback_predict_url=self.litserve_url)
+            if probe.get("healthy"):
+                return probe.get("detail") or {"status": "ok"}
+            if probe.get("status_code"):
+                logger.error(f"Health check failed with status {probe['status_code']}")
             return None
+
+        worker_results = []
+        unique_vllm_endpoints = []
+        seen_vllm = set()
+
+        for worker in registered_workers:
+            health_url, predict_url = self._worker_probe_urls(worker)
+            probe = await self._probe_endpoint_health(session, health_url, fallback_predict_url=predict_url)
+            worker_vllm_urls = list(worker.get("vllm_urls") or [])
+            for endpoint in worker_vllm_urls:
+                if endpoint and endpoint not in seen_vllm:
+                    seen_vllm.add(endpoint)
+                    unique_vllm_endpoints.append(endpoint)
+            worker_results.append(
+                {
+                    "worker_id": worker.get("worker_id"),
+                    "npu_index": worker.get("npu_index"),
+                    "port": worker.get("port"),
+                    "state": worker.get("state"),
+                    "url": probe["url"],
+                    "healthy": probe["healthy"],
+                    "status_code": probe.get("status_code"),
+                    "error": probe.get("error"),
+                    "vllm_urls": worker_vllm_urls,
+                }
+            )
+
+        vllm_results = []
+        for endpoint in unique_vllm_endpoints:
+            vllm_health_url = self._normalize_vllm_health_url(endpoint)
+            vllm_probe = await self._probe_endpoint_health(session, vllm_health_url)
+            vllm_results.append(
+                {
+                    "endpoint": endpoint,
+                    "health_url": vllm_health_url,
+                    "healthy": vllm_probe["healthy"],
+                    "status_code": vllm_probe.get("status_code"),
+                    "error": vllm_probe.get("error"),
+                }
+            )
+
+        workers_healthy = sum(1 for item in worker_results if item["healthy"])
+        vllm_healthy = sum(1 for item in vllm_results if item["healthy"])
+        all_healthy = workers_healthy == len(worker_results) and vllm_healthy == len(vllm_results)
+        if all_healthy:
+            overall_status = "healthy"
+        elif workers_healthy > 0:
+            overall_status = "degraded"
+        else:
+            overall_status = "unhealthy"
+
+        return {
+            "status": overall_status,
+            "healthy": all_healthy,
+            "workers": worker_results,
+            "vllm": vllm_results,
+            "summary": {
+                "workers_total": len(worker_results),
+                "workers_healthy": workers_healthy,
+                "vllm_total": len(vllm_results),
+                "vllm_healthy": vllm_healthy,
+            },
+        }
 
     async def schedule_loop(self):
         """
@@ -607,10 +727,10 @@ class TaskScheduler:
                         health_check_counter = 0
                         logger.info("🏥 Performing health check...")
                         health_result = await self.check_worker_health(session)
-                        if health_result:
+                        if health_result and health_result.get("healthy", True):
                             logger.info(f"✅ Workers healthy: {health_result.get('status', 'ok')}")
                         else:
-                            logger.warning("⚠️  Workers health check failed")
+                            logger.warning(f"⚠️  Workers health check failed: {health_result}")
 
                     # 3. 定期恢复孤儿任务（SQLite + Redis 两层同步，含幽灵清理）
                     stale_task_counter += 1
