@@ -39,6 +39,9 @@ from auth import (
 )
 from auth.auth_db import AuthDB
 from auth.routes import router as auth_router
+import routes_batches
+import routes_ingest
+import routes_workers
 from artifact_archive import create_task_artifact_archive
 from task_db import TaskDB, is_retryable_sqlite_busy, REDIS_QUEUE_AVAILABLE, get_redis_queue
 from version_info import API_VERSION, RELEASE_VERSION, get_version_info
@@ -132,7 +135,7 @@ TASK_LIST_COLUMNS = (
     "file_hash, lang, method, preserve_all_artifacts, retry_count, parent_task_id, "
     "is_parent, child_count, child_completed, user_id, merge_owner, merge_claimed_at, "
     "merge_attempts, merge_error, page_count, processing_seconds, "
-    "worker_group_index, worker_child_index"
+    "worker_group_index, worker_child_index, batch_id"
 )
 
 
@@ -378,9 +381,11 @@ def submit_task(
     markdownIgnoreLabels: str = Form(
         "header,header_image,footer,footer_image,number,footnote,aside_text", description="忽略的标签 (逗号分隔)"
     ),
+    batch_id: Optional[str] = Form(None, description="所属批次 ID"),
     current_user: User = Depends(require_permission(Permission.TASK_SUBMIT)),
 ):
     try:
+        normalized_batch_id = batch_id.strip() if isinstance(batch_id, str) and batch_id.strip() else None
         if start_page is not None and start_page < 0:
             raise HTTPException(status_code=422, detail="start_page must be zero or greater")
         if end_page is not None and end_page < 0:
@@ -471,6 +476,7 @@ def submit_task(
             file_hash=file_hash,
             lang=lang,
             method=method,
+            batch_id=normalized_batch_id,
         )
 
         enqueue_failed_task_ids = (
@@ -507,6 +513,7 @@ def submit_task(
             "message": message,
             "file_name": file.filename,
             "user_id": current_user.user_id,
+            "batch_id": normalized_batch_id,
             "created_at": datetime.now().isoformat(),
         }
 
@@ -1055,6 +1062,7 @@ def list_tasks(
     search: Optional[str] = Query(None, description="搜索文件名或任务ID"),
     top_level_only: bool = Query(True, description="仅返回顶层任务（隐藏拆页子分片）"),
     parent_task_id: Optional[str] = Query(None, description="按父任务ID筛选子分片"),
+    batch_id: Optional[str] = Query(None, description="按批次ID筛选任务"),
     current_user: User = Depends(get_current_active_user),
 ):
     can_view_all = current_user.has_permission(Permission.TASK_VIEW_ALL)
@@ -1070,6 +1078,10 @@ def list_tasks(
         params.append(parent_task_id)
     elif top_level_only:
         conditions.append("parent_task_id IS NULL")
+
+    if isinstance(batch_id, str) and batch_id.strip():
+        conditions.append("batch_id = ?")
+        params.append(batch_id.strip())
 
     if status:
         conditions.append("status = ?")
@@ -1373,7 +1385,32 @@ def serve_upload_file(file_path: str):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+class _DynamicTaskDBProxy:
+    """将子路由对 task_db 的访问动态转发至当前 api_server.db，兼容测试 monkeypatch。"""
+
+    def __getattr__(self, name: str):
+        return getattr(db, name)
+
+
+def _bind_p1_subrouters() -> None:
+    db_proxy = _DynamicTaskDBProxy()
+    routes_batches.bind_dependencies(db_proxy, _invalidate_queue_stats_cache)
+    routes_workers.bind_dependencies(db_proxy, _invalidate_queue_stats_cache)
+    routes_ingest.bind_dependencies(db_proxy, UPLOAD_DIR, _invalidate_queue_stats_cache)
+
+
+_bind_p1_subrouters()
+
 app.include_router(router, prefix="/api/v1")
+app.include_router(routes_batches.router, prefix="/api/v1")
+app.include_router(routes_workers.router, prefix="/api/v1")
+app.include_router(routes_ingest.router, prefix="/api/v1")
+
+
+@app.get("/metrics", tags=["Worker监控与控制"])
+def root_prometheus_metrics(request: Request):
+    """根路径 Prometheus 指标暴露（与 /api/v1/metrics 保持一致）。"""
+    return routes_workers.prometheus_metrics(request)
 
 
 @app.get("/{full_path:path}", include_in_schema=False)
@@ -1383,7 +1420,9 @@ def serve_static_frontend(full_path: str):
         raise HTTPException(status_code=404, detail="Not Found")
 
     normalized = full_path.lstrip("/")
-    if normalized in ("api", "docs", "redoc", "openapi.json") or normalized.startswith(("api/", "docs/", "redoc/")):
+    if normalized in ("api", "docs", "redoc", "openapi.json", "metrics") or normalized.startswith(
+        ("api/", "docs/", "redoc/")
+    ):
         raise HTTPException(status_code=404, detail="Not Found")
 
     dist_dir = _frontend_dist_dir()
