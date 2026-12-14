@@ -403,6 +403,8 @@ python start_all.py --enable-mcp  # MCP Server 端口 8002（默认）
 
 ## 🚢 生产部署
 
+昇腾 NPU 裸机部署使用 `scripts/tianshu.sh`，默认四卡，支持按数量或 ID 组合配置。账户统一、暂停/恢复、排空停止及旧容器回收后的共享数据复用，参见 [NPU 运维步骤](scripts/TIANSHU_OPERATIONS.md)。
+
 ### 离线部署（推荐）
 
 Tianshu 支持**完全离线部署**，提供两种部署模式：
