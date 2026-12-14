@@ -74,7 +74,8 @@ def poll_and_save(base_url, token, rel_key, item, poll_interval, timeout, downlo
         status = result.get("status")
         item["status"] = status
         if status == "completed":
-            bp.save_result(Path(item["output_dir"]), result, base_url, token, download_imgs)
+            bp.save_result(Path(item["output_dir"]), result, base_url, token, download_imgs,
+                           preserve_all_artifacts=bool(item.get("preserve_all_artifacts", False)))
             item["completed_at"] = datetime.now().isoformat()
             item["duration_sec"] = round(time.time() - start, 1)
         else:

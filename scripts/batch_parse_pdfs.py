@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 import argparse
 import csv
-import io
+import hashlib
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
 import json
+import math
 import re
 import zipfile
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, Iterator, Optional
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -20,12 +27,34 @@ def log(msg: str) -> None:
     sys.stdout.flush()
 
 
-def iter_pdfs(root: Path, recursive: bool) -> Iterator[Path]:
-    """Yield PDF files under the given root."""
-    if recursive:
-        yield from root.rglob("*.pdf")
-    else:
-        yield from root.glob("*.pdf")
+def iter_pdfs(root: Path, recursive: bool, include_word: bool = False) -> Iterator[Path]:
+    """Yield PDFs and, when requested, Word documents."""
+    extensions = {".pdf", ".doc", ".docx"} if include_word else {".pdf"}
+    paths = root.rglob("*") if recursive else root.glob("*")
+    yield from sorted(p for p in paths if p.is_file() and p.suffix.lower() in extensions)
+
+
+def convert_word_to_pdf(source: Path, temporary: Path) -> Path:
+    """Convert a temporary copy with an isolated LibreOffice profile."""
+    executable = Path(sys.executable).parent / "libreoffice"
+    if not executable.is_file():
+        raise RuntimeError(f"LibreOffice missing from Python environment: {executable}")
+    copied = temporary / source.name
+    shutil.copyfile(source, copied)
+    target = temporary / "pdf"
+    target.mkdir()
+    result = subprocess.run(
+        [str(executable), f"-env:UserInstallation={(temporary / 'profile').as_uri()}",
+         "--headless", "--convert-to", "pdf", "--outdir", str(target), str(copied)],
+        capture_output=True, text=True, timeout=300,
+    )
+    pdf = target / (source.stem + ".pdf")
+    if result.returncode or not pdf.is_file():
+        raise RuntimeError(f"Word conversion failed: {source.name}: {result.stdout} {result.stderr}")
+    with pdf.open("rb") as stream:
+        if stream.read(5) != b"%PDF-":
+            raise RuntimeError(f"Word conversion produced an invalid PDF: {source.name}")
+    return pdf
 
 
 def login(base_url: str, username: str, password: str) -> str:
@@ -48,7 +77,13 @@ def submit_task(
     max_retries: int = 4,
     retry_base_seconds: float = 2.0,
 ) -> str:
-    """Submit a PDF, retrying only responses that are safe and explicitly transient."""
+    """Convert Word locally, then submit PDF with transient-response retries."""
+    if pdf_path.suffix.lower() in {".doc", ".docx"}:
+        log(f"Word → PDF: {pdf_path.name}")
+        with tempfile.TemporaryDirectory(prefix="mineru-word-") as temporary:
+            converted = convert_word_to_pdf(pdf_path, Path(temporary))
+            return submit_task(base_url, token, converted, backend, lang, method,
+                               preserve_all_artifacts, max_retries, retry_base_seconds)
     url = f"{base_url}/api/v1/tasks/submit"
     headers = {"Authorization": f"Bearer {token}"}
     data = {
@@ -169,32 +204,67 @@ def download_images(
             continue
 
 
-def download_task_results(base_url: str, token: str, task_id: str, out_dir: Path) -> None:
-    """Download and safely extract every retained task artifact."""
-    url = f"{base_url}/api/v1/tasks/{task_id}/download"
-    headers = {"Authorization": f"Bearer {token}"}
-    resp = requests.get(url, headers=headers, timeout=3600)
-    resp.raise_for_status()
-
-    safe_mkdir(out_dir)
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as archive:
-        files = [info for info in archive.infolist() if not info.is_dir()]
-        roots = {Path(info.filename).parts[0] for info in files if Path(info.filename).parts}
-        strip_root = len(roots) == 1
-        for info in files:
-            parts = Path(info.filename).parts
-            relative = Path(*parts[1:]) if strip_root else Path(*parts)
-            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
-                continue
-            destination = (out_dir / relative).resolve()
-            if not destination.is_relative_to(out_dir.resolve()):
-                continue
-            safe_mkdir(destination.parent)
-            with archive.open(info) as source, destination.open("wb") as target:
-                while chunk := source.read(1024 * 1024):
+def download_task_results(
+    base_url: str, token: str, task_id: str, out_dir: Path,
+    profile: str = "canonical", task_result: Optional[dict] = None,
+) -> None:
+    """Validate a staged archive before replacing any existing result directory."""
+    safe_mkdir(out_dir.parent)
+    backup = out_dir.with_name(out_dir.name + ".previous")
+    if backup.exists():
+        if out_dir.exists():
+            raise ValueError(f"Previous result backup needs review: {backup}")
+        backup.rename(out_dir)
+    with tempfile.TemporaryDirectory(prefix=".mineru-", dir=out_dir.parent) as temporary:
+        staging = Path(temporary) / "result"
+        staging.mkdir()
+        archive_path = Path(temporary) / "download.zip"
+        with requests.get(
+            f"{base_url}/api/v1/tasks/{task_id}/download",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"profile": profile}, timeout=3600, stream=True,
+        ) as response:
+            response.raise_for_status()
+            with archive_path.open("wb") as target:
+                for chunk in response.iter_content(1024 * 1024):
                     target.write(chunk)
-
-    (out_dir / ".mineru_artifacts_complete").write_text(task_id, encoding="utf-8")
+        with zipfile.ZipFile(archive_path) as archive:
+            files = [info for info in archive.infolist() if not info.is_dir()]
+            paths = [PurePosixPath(info.filename) for info in files]
+            strip_root = bool(paths) and all(len(path.parts) > 1 for path in paths) and len({path.parts[0] for path in paths}) == 1
+            for info, path in zip(files, paths):
+                if path.is_absolute() or ".." in path.parts or "\\" in info.filename or stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError(f"Unsafe archive member: {info.filename}")
+                relative = Path(*path.parts[1:]) if strip_root else Path(*path.parts)
+                destination = staging / relative
+                if not destination.resolve().is_relative_to(staging.resolve()):
+                    raise ValueError(f"Unsafe archive member: {info.filename}")
+                safe_mkdir(destination.parent)
+                with archive.open(info) as source, destination.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+        if not (staging / "full.md").is_file() or not (staging / "result.json").is_file():
+            raise ValueError("Incomplete artifact archive: full.md and result.json are required")
+        json.loads((staging / "result.json").read_text(encoding="utf-8"))
+        for image_url in extract_image_urls((staging / "full.md").read_text(encoding="utf-8")):
+            parsed = urlsplit(image_url.strip("<>"))
+            if parsed.scheme == "data":
+                continue
+            image = (staging / unquote(parsed.path)).resolve()
+            if parsed.scheme or parsed.netloc or not image.is_relative_to(staging.resolve()) or not image.is_file():
+                raise ValueError(f"Missing or non-local Markdown image: {image_url}")
+        if task_result is not None:
+            (staging / "task_meta.json").write_text(json.dumps(task_result, ensure_ascii=False, indent=2), encoding="utf-8")
+        (staging / ".mineru_artifacts_complete").write_text(task_id, encoding="utf-8")
+        if out_dir.exists():
+            out_dir.rename(backup)
+        try:
+            staging.rename(out_dir)
+        except BaseException:
+            if backup.exists():
+                backup.rename(out_dir)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
 
 
 def save_result(
@@ -203,8 +273,13 @@ def save_result(
     base_url: str,
     token: str,
     download_results: bool,
+    preserve_all_artifacts: bool = False,
 ) -> None:
     """Save task result files into output directory."""
+    if download_results:
+        download_task_results(base_url, token, task_result["task_id"], out_dir,
+                              "all" if preserve_all_artifacts else "canonical", task_result)
+        return
     safe_mkdir(out_dir)
 
     (out_dir / "task_meta.json").write_text(json.dumps(task_result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -224,33 +299,85 @@ def save_result(
             json.dumps(mineru_model_content, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    if download_results:
-        try:
-            download_task_results(base_url, token, task_result["task_id"], out_dir)
-        except requests.HTTPError as exc:
-            if exc.response is None or exc.response.status_code not in (404, 405):
-                raise
-            log(f"Full artifact endpoint unavailable; falling back to image download: {exc}")
-            if md_content:
-                download_images(base_url, token, md_content, out_dir / "images")
-
 
 def build_output_path(input_root: Path, output_root: Path, pdf_path: Path) -> Path:
     """Mirror input directory structure under output root."""
     rel = pdf_path.relative_to(input_root)
-    return output_root / rel.parent / rel.stem
+    return output_root / rel.parent / (rel.name if rel.suffix.lower() in {".doc", ".docx"} else rel.stem)
 
 
-def is_output_complete(output_dir: Path, require_artifacts: bool) -> bool:
+def is_output_complete(output_dir: Path, require_artifacts: bool, task_id: Optional[str] = None) -> bool:
     if not output_dir.exists():
         return False
-    if not (output_dir / "result.md").exists():
+    if not (output_dir / "full.md").is_file():
         return False
-    if not (output_dir / "mineru_model.json").exists():
+    if not (output_dir / "result.json").is_file():
         return False
-    if require_artifacts and not (output_dir / ".mineru_artifacts_complete").exists():
+    marker = output_dir / ".mineru_artifacts_complete"
+    if require_artifacts and (not marker.is_file() or (task_id and marker.read_text(encoding="utf-8") != task_id)):
         return False
     return True
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def archive_source_pdf(item: dict, before_remove=None) -> None:
+    """Remove input only after a durable, verified copy exists beside its results."""
+    source, output = Path(item["pdf_path"]), Path(item["output_dir"])
+    if not is_output_complete(output, True, item["task_id"]):
+        raise ValueError("Cannot archive source before result download completes")
+    destination = output / source.name
+    if source.is_symlink() or destination.is_symlink():
+        raise ValueError("Source archival does not accept symbolic links")
+    if not source.exists():
+        if item.get("source_sha256") and destination.is_file() and file_sha256(destination) == item["source_sha256"]:
+            item.update(archived_pdf=str(destination), source_removed=True)
+            return
+        raise ValueError(f"Source is missing without a verified archive: {source}")
+    before = source.stat()
+    if item["source"] != {"size": before.st_size, "mtime_ns": before.st_mtime_ns}:
+        raise ValueError(f"Source changed since submission: {source}")
+    original_hash = file_sha256(source)
+    if destination.exists():
+        if not destination.is_file() or file_sha256(destination) != original_hash:
+            raise ValueError(f"Existing archived PDF differs; input retained: {destination}")
+    else:
+        fd, temporary = tempfile.mkstemp(prefix=".source-", suffix=".pdf", dir=output)
+        temporary = Path(temporary)
+        try:
+            with os.fdopen(fd, "wb") as target, source.open("rb") as origin:
+                shutil.copyfileobj(origin, target)
+                target.flush()
+                os.fsync(target.fileno())
+            if file_sha256(temporary) != original_hash:
+                raise ValueError("Copied PDF checksum mismatch; input retained")
+            # Publish without replacing a concurrently created archive.
+            os.link(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    with destination.open("rb") as archived:
+        os.fsync(archived.fileno())
+    directory_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+    after = source.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+    ) or file_sha256(source) != original_hash:
+        raise ValueError("Source changed during archival; input retained")
+    item.update(archived_pdf=str(destination), source_sha256=original_hash)
+    if before_remove is not None:
+        before_remove()
+    source.unlink()
+    item["source_removed"] = True
 
 
 def load_tasks(tasks_file: Path) -> Dict[str, dict]:
@@ -258,9 +385,12 @@ def load_tasks(tasks_file: Path) -> Dict[str, dict]:
         return {}
     try:
         data = json.loads(tasks_file.read_text(encoding="utf-8"))
-        return data.get("tasks", {})
-    except Exception:
-        return {}
+        tasks = data["tasks"]
+        if not isinstance(tasks, dict) or not all(isinstance(item, dict) for item in tasks.values()):
+            raise ValueError("tasks must be an object of task records")
+        return tasks
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid batch state {tasks_file}: {exc}; use a separate output directory or --no-resume") from exc
 
 
 def save_tasks(tasks_file: Path, tasks: Dict[str, dict]) -> None:
@@ -290,13 +420,14 @@ def update_summary(summary_json: Path, summary_csv: Path, tasks: Dict[str, dict]
         "updated_at": datetime.now().isoformat(),
         "total": len(entries),
         "completed": sum(1 for e in entries if e.get("status") == "completed"),
-        "failed": sum(1 for e in entries if e.get("status") in ("failed", "timeout", "submit_failed")),
+        "failed": sum(1 for e in entries if e.get("status") in ("failed", "timeout", "submit_failed", "download_failed", "query_failed", "source_move_failed")),
         "pending": sum(1 for e in entries if e.get("status") in ("pending", "processing")),
         "entries": entries,
     }
     safe_mkdir(summary_json.parent)
     summary_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    safe_mkdir(summary_csv.parent)
     with summary_csv.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
             f,
@@ -310,6 +441,8 @@ def update_summary(summary_json: Path, summary_csv: Path, tasks: Dict[str, dict]
                 "duration_sec",
                 "retry_count",
                 "output_dir",
+                "archived_pdf",
+                "source_removed",
                 "error",
             ],
         )
@@ -318,15 +451,15 @@ def update_summary(summary_json: Path, summary_csv: Path, tasks: Dict[str, dict]
             writer.writerow({k: e.get(k) for k in writer.fieldnames})
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Batch parse PDFs via MinerU Tianshu API")
-    parser.add_argument("--base-url", required=True, help="API base URL, e.g. http://localhost:8000")
-    parser.add_argument("--input-root", required=True, help="Root folder containing PDFs")
-    parser.add_argument("--output-root", required=True, help="Root folder to store results")
-    parser.add_argument("--recursive", action="store_true", help="Recursively scan PDFs")
-    parser.add_argument("--username", help="Login username")
-    parser.add_argument("--password", help="Login password")
-    parser.add_argument("--token", help="Bearer token (skip login if provided)")
+    parser.add_argument("--base-url", help="API URL; default: TIANSHU_URL or saved local API port")
+    parser.add_argument("--input-root", default=str(Path(__file__).resolve().parents[1] / "input"), help="PDF root (default: repository input/)")
+    parser.add_argument("--output-root", default=str(Path(__file__).resolve().parents[1] / "output"), help="Result root (default: repository output/)")
+    parser.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True, help="Recursively scan PDFs (default: enabled)")
+    parser.add_argument("--username", default=os.environ.get("TIANSHU_USER"), help="Login username")
+    parser.add_argument("--password", default=os.environ.get("TIANSHU_PASS"), help="Login password")
+    parser.add_argument("--token", default=os.environ.get("TIANSHU_TOKEN"), help="Bearer token (skip login if provided)")
     parser.add_argument("--backend", default="hybrid-auto-engine", help="Backend name")
     parser.add_argument("--lang", default="auto", help="Language")
     parser.add_argument("--method", default="auto", help="Method: auto/txt/ocr")
@@ -342,222 +475,222 @@ def main() -> None:
         action="store_true",
         help="Submit in full artifact mode and download every retained result file",
     )
+    parser.add_argument("--include-word", action="store_true", help="Convert DOC/DOCX locally with LibreOffice before PDF submission")
     parser.add_argument("--batch-size", type=int, default=100, help="Max PDFs per submit batch")
-    parser.add_argument("--max-retries", type=int, default=0, help="Max retries per task (failed/timeout)")
+    parser.add_argument("--max-retries", type=int, default=0, help="Retries only for server-confirmed failed tasks")
     parser.add_argument("--submit-max-retries", type=int, default=4, help="Retries for transient submit HTTP failures")
     parser.add_argument("--submit-retry-base-seconds", type=float, default=2.0, help="Initial submit retry delay")
     parser.add_argument("--tasks-file", help="Tasks state JSON file")
     parser.add_argument("--summary-json", help="Summary JSON output path")
     parser.add_argument("--summary-csv", help="Summary CSV output path")
+    parser.add_argument("--move-source", action=argparse.BooleanOptionalAction, default=False,
+                        help="Copy successful originals beside results, verify SHA-256, then remove input originals")
     parser.add_argument("--no-resume", action="store_true", help="Disable resume (ignore tasks file)")
-    args = parser.parse_args()
+    return parser
 
-    base_url = args.base_url.rstrip("/")
-    input_root = Path(args.input_root).resolve()
-    output_root = Path(args.output_root).resolve()
 
+def resolve_base_url(explicit: Optional[str]) -> str:
+    url = explicit or os.environ.get("TIANSHU_URL")
+    if not url:
+        instance = os.environ.get("TIANSHU_INSTANCE_ID", "mineru-runner-worker-0")
+        runtime = Path(os.environ.get("RUNTIME_CONFIG_DIR", f"/share/wangjiong/databases/mineru_database/{instance}/runtime_config"))
+        record = runtime / "api-port"
+        port = os.environ.get("API_PORT", "8000")
+        if record.exists():
+            values = record.read_text().split()
+            if len(values) != 2 or not all(v.isascii() and v.isdecimal() and 1 <= int(v) <= 65535 for v in values):
+                raise ValueError(f"Invalid API port record: {record}")
+            port = values[1]
+        if not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise ValueError(f"Invalid API_PORT: {port}")
+        url = f"http://127.0.0.1:{port}"
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("API URL must be an HTTP(S) base URL without credentials, query or fragment")
+    return url.rstrip("/")
+
+
+def prepare_tasks(args, input_root: Path, output_root: Path, tasks_file: Path) -> Dict[str, dict]:
+    pdfs = list(iter_pdfs(input_root, args.recursive, args.include_word))
+    if not pdfs and not args.move_source:
+        raise ValueError(f"No supported documents found under {input_root}")
+    options = {key: getattr(args, key) for key in ("backend", "lang", "method", "download_all_artifacts")}
+    old = {} if args.no_resume else load_tasks(tasks_file)
+    for rel, item in old.items():
+        expected = input_root / rel
+        if (not expected.resolve().is_relative_to(input_root) or item.get("pdf_path") != str(expected)
+                or item.get("options") != options
+                or item.get("output_dir") != str(build_output_path(input_root, output_root, expected))):
+            raise ValueError("Batch state has incompatible input/options; use a separate output directory or --no-resume")
+    tasks = {}
+    destinations = set()
+    for pdf in pdfs:
+        rel = pdf.relative_to(input_root).as_posix()
+        out_dir = build_output_path(input_root, output_root, pdf)
+        if not out_dir.resolve().is_relative_to(output_root) or out_dir in destinations or (out_dir.exists() and not out_dir.is_dir()):
+            raise ValueError(f"Output path collision or escape: {out_dir}")
+        destinations.add(out_dir)
+        source_stat = pdf.stat()
+        fingerprint = {"size": source_stat.st_size, "mtime_ns": source_stat.st_mtime_ns}
+        item = old.get(rel)
+        if item is not None and (item.get("source") != fingerprint or item.get("output_dir") != str(out_dir)):
+            raise ValueError(f"Source or output changed for {rel}; use a separate output directory or --no-resume")
+        if item is None:
+            item = dict(pdf_path=str(pdf), relative_path=rel, output_dir=str(out_dir),
+                        task_id=None, status="pending", submitted_at=None, completed_at=None,
+                        duration_sec=None, retry_count=0, error=None, source=fingerprint,
+                        options=options, preserve_all_artifacts=args.download_all_artifacts)
+        if item.get("task_id") and is_output_complete(out_dir, True, item["task_id"]):
+            item["status"] = "completed"
+        elif item.get("status") == "completed":
+            item["status"] = "download_failed"
+        if args.move_source:
+            item["source_removed"] = False
+        tasks[rel] = item
+    if args.move_source:
+        for rel, item in old.items():
+            if rel not in tasks and item.get("archived_pdf") and not Path(item["pdf_path"]).exists():
+                archived_dir = Path(item["output_dir"])
+                if archived_dir in destinations:
+                    raise ValueError(f"Output conflicts with previously archived PDF: {archived_dir}")
+                destinations.add(archived_dir)
+                if not is_output_complete(Path(item["output_dir"]), True, item["task_id"]) or not Path(item["archived_pdf"]).is_file():
+                    raise ValueError(f"Previously archived result is missing: {rel}")
+                if not item.get("source_removed"):
+                    archive_source_pdf(item)
+                    item.update(status="completed", error=None)
+                tasks[rel] = item
+    for destination in destinations:
+        if destination.with_name(destination.name + ".previous") in destinations:
+            raise ValueError(f"Output conflicts with result backup: {destination}")
+    return tasks
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    for name in ("batch_size", "poll_interval", "timeout"):
+        if getattr(args, name) <= 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    for name in ("max_retries", "submit_max_retries", "submit_retry_base_seconds"):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            raise ValueError(f"--{name.replace('_', '-')} must be nonnegative")
+    input_root, output_root = Path(args.input_root).resolve(), Path(args.output_root).resolve()
+    if not input_root.is_dir():
+        raise ValueError(f"Input root is not a directory: {input_root}")
+    if input_root.is_relative_to(output_root) or output_root.is_relative_to(input_root):
+        raise ValueError("Input and output directories must not overlap")
     tasks_file = Path(args.tasks_file).resolve() if args.tasks_file else output_root / "batch_tasks.json"
     summary_json = Path(args.summary_json).resolve() if args.summary_json else output_root / "summary.json"
     summary_csv = Path(args.summary_csv).resolve() if args.summary_csv else output_root / "summary.csv"
-
-    log("Stage 1/6: validate input")
-    if not input_root.exists():
-        raise SystemExit(f"Input root does not exist: {input_root}")
-
-    if args.token:
-        log("Stage 2/6: using provided token")
-        token = args.token
-    else:
+    tasks = prepare_tasks(args, input_root, output_root, tasks_file)
+    if not tasks:
+        log("No supported documents remain in input; nothing to submit")
+        return 0
+    reports = (tasks_file, summary_json, summary_csv)
+    if len(set(reports)) != 3:
+        raise ValueError("State and summary files must use distinct paths")
+    for report in reports:
+        if report.is_relative_to(input_root) or (report.exists() and not report.is_file()):
+            raise ValueError(f"Invalid report path: {report}")
+        for item in tasks.values():
+            destination = Path(item["output_dir"])
+            if report.is_relative_to(destination) or destination.is_relative_to(report):
+                raise ValueError(f"Report conflicts with PDF output: {report}")
+    base_url = resolve_base_url(args.base_url)
+    log(f"Input: {input_root}; output: {output_root}; documents: {len(tasks)}; API: {base_url}")
+    # Probe identity before sending credentials or PDFs to a possibly unrelated listener.
+    version = requests.get(f"{base_url}/api/v1/version", timeout=30)
+    version.raise_for_status()
+    identity = version.json()
+    if not isinstance(identity, dict) or identity.get("service") != "mineru-tianshu":
+        raise ValueError("The API endpoint is not MinerU Tianshu")
+    token = args.token
+    if not token:
         if not args.username or not args.password:
-            raise SystemExit("Provide --token or --username/--password")
-        log("Stage 2/6: login")
+            raise ValueError("Provide --token or --username/--password (TIANSHU_TOKEN or TIANSHU_USER/TIANSHU_PASS)")
         token = login(base_url, args.username, args.password)
 
-    log("Stage 3/6: scan PDFs")
-    pdfs = list(iter_pdfs(input_root, args.recursive))
-    if not pdfs:
-        raise SystemExit("No PDFs found")
-    log(f"Found {len(pdfs)} PDFs")
-
-    resume = not args.no_resume
-    preserve_all_artifacts = args.download_all_artifacts
-    download_results = True
-
-    tasks: Dict[str, dict] = {} if not resume else load_tasks(tasks_file)
-
-    for pdf in pdfs:
-        rel = str(pdf.relative_to(input_root))
-        out_dir = build_output_path(input_root, output_root, pdf)
-        if rel not in tasks:
-            tasks[rel] = {
-                "pdf_path": str(pdf),
-                "relative_path": rel,
-                "task_id": None,
-                "status": "pending",
-                "submitted_at": None,
-                "completed_at": None,
-                "duration_sec": None,
-                "retry_count": 0,
-                "output_dir": str(out_dir),
-                "error": None,
-                "last_update": datetime.now().isoformat(),
-                "preserve_all_artifacts": preserve_all_artifacts,
-            }
-
-    for rel, item in tasks.items():
-        # Compact and full parses are different logical tasks. A policy change
-        # must submit a new task even when this batch state file already exists.
-        previous_policy = bool(item.get("preserve_all_artifacts", False))
-        policy_changed = previous_policy != preserve_all_artifacts
-        if policy_changed:
-            item["task_id"] = None
-            item["status"] = "pending"
-            item["completed_at"] = None
-            item["duration_sec"] = None
-            item["preserve_all_artifacts"] = preserve_all_artifacts
-        out_dir = Path(item["output_dir"])
-        if not policy_changed and is_output_complete(out_dir, download_results):
-            item["status"] = "completed"
-            item["completed_at"] = item.get("completed_at") or datetime.now().isoformat()
-            item["duration_sec"] = item.get("duration_sec") or 0
-            item["last_update"] = datetime.now().isoformat()
-        elif download_results and item.get("status") == "completed" and item.get("task_id"):
-            # A previous run downloaded only the API summary/images. Revisit the
-            # already-completed server task and fetch its complete artifact archive.
-            item["status"] = "processing"
-            item["last_update"] = datetime.now().isoformat()
-
-    save_tasks(tasks_file, tasks)
-
-    def calc_avg_duration() -> Optional[float]:
-        durations = [t.get("duration_sec") for t in tasks.values() if t.get("status") == "completed"]
-        durations = [d for d in durations if isinstance(d, (int, float)) and d > 0]
-        if not durations:
-            return None
-        return sum(durations) / len(durations)
-
-    pending_rels = [r for r, t in tasks.items() if t.get("status") != "completed"]
-    total_pending = len(pending_rels)
-    log(f"Pending tasks: {total_pending}")
-
-    for batch_start in range(0, total_pending, args.batch_size):
-        batch_rels = pending_rels[batch_start : batch_start + args.batch_size]
-        log(f"Stage 4/6: submit batch {batch_start // args.batch_size + 1} ({len(batch_rels)} tasks)")
-
-        for rel in batch_rels:
-            item = tasks[rel]
-            pdf_path = Path(item["pdf_path"])
-
-            if item.get("task_id") and item.get("status") in ("pending", "processing"):
-                continue
-
-            out_dir = Path(item["output_dir"])
-            if item.get("task_id") and is_output_complete(out_dir, download_results):
-                item["status"] = "completed"
-                item["completed_at"] = item.get("completed_at") or datetime.now().isoformat()
-                item["duration_sec"] = item.get("duration_sec") or 0
-                item["last_update"] = datetime.now().isoformat()
-                continue
-
-            try:
-                task_id = submit_task(
-                    base_url,
-                    token,
-                    pdf_path,
-                    args.backend,
-                    args.lang,
-                    args.method,
-                    preserve_all_artifacts=preserve_all_artifacts,
-                    max_retries=args.submit_max_retries,
-                    retry_base_seconds=args.submit_retry_base_seconds,
-                )
-                item["task_id"] = task_id
-                item["status"] = "pending"
-                item["submitted_at"] = datetime.now().isoformat()
-                item["last_update"] = datetime.now().isoformat()
-                log(f"Submitted: {rel} -> {task_id}")
-            except Exception as e:
-                item["status"] = "submit_failed"
-                item["error"] = str(e)
-                item["last_update"] = datetime.now().isoformat()
-                log(f"Submit failed: {rel} ({e})")
-            finally:
-                save_tasks(tasks_file, tasks)
-
-        save_tasks(tasks_file, tasks)
-
-        log("Stage 5/6: poll tasks")
-        for rel in batch_rels:
-            item = tasks[rel]
-            task_id = item.get("task_id")
-            if not task_id:
-                continue
-            if item.get("status") == "completed":
-                continue
-
-            attempts = 0
-            while True:
-                try:
-                    start_time = time.time()
-                    result = poll_task(base_url, token, task_id, args.poll_interval, args.timeout)
-                    status = result.get("status")
-                    item["status"] = status
-                    if status == "completed":
-                        save_result(Path(item["output_dir"]), result, base_url, token, download_results)
-                        item["completed_at"] = datetime.now().isoformat()
-                        item["duration_sec"] = time.time() - start_time
-                        item["last_update"] = datetime.now().isoformat()
-                        break
-                    item["error"] = result.get("error_message")
-                    item["last_update"] = datetime.now().isoformat()
-
-                    if attempts < args.max_retries:
-                        attempts += 1
-                        item["retry_count"] = item.get("retry_count", 0) + 1
-                        log(f"Retrying task {task_id} (attempt {attempts}/{args.max_retries})")
-                        retry_task(base_url, token, task_id)
-                        continue
-                    break
-                except TimeoutError as e:
-                    item["status"] = "timeout"
-                    item["error"] = str(e)
-                    item["last_update"] = datetime.now().isoformat()
-                    if attempts < args.max_retries:
-                        attempts += 1
-                        item["retry_count"] = item.get("retry_count", 0) + 1
-                        log(f"Retrying task {task_id} after timeout (attempt {attempts}/{args.max_retries})")
-                        retry_task(base_url, token, task_id)
-                        continue
-                    log(f"Timeout: {rel} ({e})")
-                    break
-                except Exception as e:
-                    item["status"] = "failed"
-                    item["error"] = str(e)
-                    item["last_update"] = datetime.now().isoformat()
-                    if attempts < args.max_retries:
-                        attempts += 1
-                        item["retry_count"] = item.get("retry_count", 0) + 1
-                        log(f"Retrying task {task_id} after error (attempt {attempts}/{args.max_retries})")
-                        retry_task(base_url, token, task_id)
-                        continue
-                    log(f"Failed: {rel} ({e})")
-                    break
-
-            avg = calc_avg_duration()
-            remaining = sum(1 for t in tasks.values() if t.get("status") != "completed")
-            eta = avg * remaining if avg else None
-            log(
-                f"Progress: completed={sum(1 for t in tasks.values() if t.get('status') == 'completed')}, "
-                f"remaining={remaining}, avg={format_seconds(avg)}, ETA={format_seconds(eta)}"
-            )
-
+    def checkpoint():
         save_tasks(tasks_file, tasks)
         update_summary(summary_json, summary_csv, tasks)
 
-    log("Stage 6/6: finalize summary")
-    update_summary(summary_json, summary_csv, tasks)
-    log(f"Summary written: {summary_json} , {summary_csv}")
+    def move_completed_source(item):
+        try:
+            archive_source_pdf(item, checkpoint)
+            item.update(status="completed", error=None)
+        except Exception as exc:
+            item.update(status="source_move_failed", error=str(exc))
+            log(f"Source retained: {item['relative_path']}: {exc}")
+        finally:
+            item["last_update"] = datetime.now().isoformat()
+            checkpoint()
+
+    checkpoint()
+    if args.move_source:
+        for item in tasks.values():
+            if item["status"] == "completed" and not item.get("source_removed"):
+                move_completed_source(item)
+    pending = [item for item in tasks.values() if item["status"] not in ("completed", "source_move_failed")]
+    for offset in range(0, len(pending), args.batch_size):
+        batch = pending[offset:offset + args.batch_size]
+        log(f"Submit batch {offset // args.batch_size + 1}: {len(batch)} documents")
+        for item in batch:
+            if item.get("task_id"):
+                continue
+            try:
+                item["task_id"] = submit_task(base_url, token, Path(item["pdf_path"]), args.backend,
+                                              args.lang, args.method, args.download_all_artifacts,
+                                              args.submit_max_retries, args.submit_retry_base_seconds)
+                item.update(status="pending", submitted_at=datetime.now().isoformat(), error=None)
+                log(f"Submitted: {item['relative_path']} -> {item['task_id']}")
+            except Exception as exc:
+                item.update(status="submit_failed", error=str(exc))
+                log(f"Submit failed: {item['relative_path']}: {exc}")
+            finally:
+                checkpoint()
+        for item in batch:
+            if not item.get("task_id"):
+                continue
+            start = time.monotonic()
+            attempts = 0
+            phase = "query_failed"
+            try:
+                while True:
+                    result = poll_task(base_url, token, item["task_id"], args.poll_interval, args.timeout)
+                    if result["status"] == "completed":
+                        phase = "download_failed"
+                        save_result(Path(item["output_dir"]), result, base_url, token, True, args.download_all_artifacts)
+                        item.update(status="completed", completed_at=datetime.now().isoformat(),
+                                    duration_sec=round(time.monotonic() - start, 2), error=None)
+                        checkpoint()
+                        if args.move_source:
+                            move_completed_source(item)
+                        break
+                    item.update(status="failed", error=result.get("error_message"))
+                    checkpoint()
+                    if attempts >= args.max_retries:
+                        break
+                    retry_task(base_url, token, item["task_id"])
+                    attempts += 1
+                    item["retry_count"] += 1
+                    item["status"] = "pending"
+                    checkpoint()
+            except TimeoutError as exc:
+                item.update(status="timeout", error=str(exc))
+            except Exception as exc:
+                item.update(status=phase, error=str(exc))
+            finally:
+                item["last_update"] = datetime.now().isoformat()
+                checkpoint()
+            log(f"{item['relative_path']}: {item['status']}" + (f" ({item['error']})" if item.get("error") else ""))
+    incomplete = sum(item["status"] != "completed" for item in tasks.values())
+    log(f"Completed: {len(tasks) - incomplete}/{len(tasks)}; summaries: {summary_json}, {summary_csv}")
+    return 1 if incomplete else 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, requests.RequestException) as exc:
+        log(f"ERROR: {exc}")
+        sys.exit(1)

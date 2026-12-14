@@ -1,13 +1,4 @@
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/03/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/04/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/05/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/06/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/07/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/08/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/09/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/0a/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/0b/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/0c/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/0d/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/0e/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
-python scripts/batch_parse_pdfs.py --base-url http://0.0.0.0:8000 --input-root /share/wangjiong/databases/escorpus-assets/pdfs/oa/by_sha256/0f/ --output-root /share/wangjiong/databases/escorpus-assets/pdfs_parsed --username admin --password admin123
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec "${PYTHON_BIN:-/data/miniconda3/envs/mineru/bin/python}" "$SCRIPT_DIR/batch_parse_pdfs.py" "$@"
