@@ -20,6 +20,14 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
+_BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+try:
+    from local_ingest import convert_word_to_pdf_isolated
+except ImportError:
+    convert_word_to_pdf_isolated = None
+
 
 def log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -37,6 +45,14 @@ def iter_pdfs(root: Path, recursive: bool, include_word: bool = False) -> Iterat
 def convert_word_to_pdf(source: Path, temporary: Path) -> Path:
     """Convert a temporary copy with an isolated LibreOffice profile."""
     executable = Path(sys.executable).parent / "libreoffice"
+    if convert_word_to_pdf_isolated is not None:
+        return convert_word_to_pdf_isolated(
+            source,
+            temporary,
+            timeout=300,
+            libreoffice_bin=executable if executable.is_file() else None,
+            runner=subprocess.run,
+        )
     if not executable.is_file():
         raise RuntimeError(f"LibreOffice missing from Python environment: {executable}")
     copied = temporary / source.name
@@ -57,6 +73,15 @@ def convert_word_to_pdf(source: Path, temporary: Path) -> Path:
     return pdf
 
 
+def build_auth_headers(token: Optional[str] = None, api_key: Optional[str] = None) -> Dict[str, str]:
+    """Build authentication headers preferring X-API-Key over Bearer token."""
+    if api_key:
+        return {"X-API-Key": api_key}
+    if token:
+        return {"Authorization": f"Bearer {token}"}
+    return {}
+
+
 def login(base_url: str, username: str, password: str) -> str:
     """Login and return access token."""
     url = f"{base_url}/api/v1/auth/login"
@@ -66,9 +91,105 @@ def login(base_url: str, username: str, password: str) -> str:
     return data["access_token"]
 
 
+def create_batch(
+    base_url: str,
+    token: Optional[str],
+    name: str,
+    source_root: Optional[str] = None,
+    output_root: Optional[str] = None,
+    default_options: Optional[dict] = None,
+    *,
+    api_key: Optional[str] = None,
+) -> Optional[str]:
+    """Create a server-side batch via POST /api/v1/batches; return None on HTTP 404."""
+    url = f"{base_url}/api/v1/batches"
+    headers = build_auth_headers(token, api_key)
+    payload: dict = {"name": name}
+    if source_root is not None:
+        payload["source_root"] = str(source_root)
+    if output_root is not None:
+        payload["output_root"] = str(output_root)
+    if default_options is not None:
+        payload["default_options"] = default_options
+    resp = requests.post(url, headers=headers, json=payload, timeout=30)
+    if resp.status_code == 404:
+        log(f"Server does not support /api/v1/batches (HTTP 404); continuing without batch_id for '{name}'")
+        return None
+    resp.raise_for_status()
+    body = resp.json()
+    if isinstance(body, dict):
+        batch = body.get("batch")
+        if isinstance(batch, dict) and batch.get("batch_id"):
+            return str(batch["batch_id"])
+        if body.get("batch_id"):
+            return str(body["batch_id"])
+    raise ValueError(f"Unexpected /api/v1/batches response: {body}")
+
+
+def _retry_delay_seconds(resp, attempt: int, retry_base_seconds: float) -> float:
+    retry_after = resp.headers.get("Retry-After")
+    try:
+        delay = float(retry_after) if retry_after is not None else retry_base_seconds * (2**attempt)
+    except ValueError:
+        delay = retry_base_seconds * (2**attempt)
+    return min(max(delay, 0.0), 30.0)
+
+
+def _is_retryable_submit_response(resp) -> bool:
+    body = resp.text.lower()
+    return resp.status_code in {429, 503} or (
+        resp.status_code == 500 and ("database is locked" in body or "sqlite_write_busy" in body)
+    )
+
+
+def submit_local_task(
+    base_url: str,
+    token: Optional[str],
+    local_path: Path,
+    backend: str,
+    lang: str,
+    method: str,
+    preserve_all_artifacts: bool = False,
+    max_retries: int = 4,
+    retry_base_seconds: float = 2.0,
+    *,
+    api_key: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    link_mode: str = "hardlink",
+    convert_office_to_pdf: bool = True,
+) -> str:
+    """Submit a local path via zero-copy POST /api/v1/tasks/submit-local."""
+    url = f"{base_url}/api/v1/tasks/submit-local"
+    headers = build_auth_headers(token, api_key)
+    path_obj = Path(local_path)
+    abs_path = path_obj if path_obj.is_absolute() else path_obj.resolve()
+    payload = {
+        "local_path": str(abs_path),
+        "backend": backend,
+        "lang": lang,
+        "method": method,
+        "priority": 0,
+        "batch_id": batch_id,
+        "link_mode": link_mode,
+        "convert_office_to_pdf": convert_office_to_pdf,
+        "preserve_all_artifacts": preserve_all_artifacts,
+        "options": {},
+    }
+    for attempt in range(max_retries + 1):
+        resp = requests.post(url, headers=headers, json=payload, timeout=120)
+        if resp.ok:
+            return resp.json()["task_id"]
+        if not _is_retryable_submit_response(resp) or attempt >= max_retries:
+            resp.raise_for_status()
+        delay = _retry_delay_seconds(resp, attempt, retry_base_seconds)
+        log(f"Transient local submit failure HTTP {resp.status_code}; retry {attempt + 1}/{max_retries} in {delay:.1f}s")
+        time.sleep(delay)
+    raise RuntimeError("unreachable submit retry state")
+
+
 def submit_task(
     base_url: str,
-    token: str,
+    token: Optional[str],
     pdf_path: Path,
     backend: str,
     lang: str,
@@ -76,63 +197,72 @@ def submit_task(
     preserve_all_artifacts: bool = False,
     max_retries: int = 4,
     retry_base_seconds: float = 2.0,
+    *,
+    api_key: Optional[str] = None,
+    batch_id: Optional[str] = None,
 ) -> str:
     """Convert Word locally, then submit PDF with transient-response retries."""
     if pdf_path.suffix.lower() in {".doc", ".docx"}:
         log(f"Word → PDF: {pdf_path.name}")
         with tempfile.TemporaryDirectory(prefix="mineru-word-") as temporary:
             converted = convert_word_to_pdf(pdf_path, Path(temporary))
-            return submit_task(base_url, token, converted, backend, lang, method,
-                               preserve_all_artifacts, max_retries, retry_base_seconds)
+            return submit_task(
+                base_url,
+                token,
+                converted,
+                backend,
+                lang,
+                method,
+                preserve_all_artifacts,
+                max_retries,
+                retry_base_seconds,
+                api_key=api_key,
+                batch_id=batch_id,
+            )
     url = f"{base_url}/api/v1/tasks/submit"
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = build_auth_headers(token, api_key)
     data = {
         "backend": backend,
         "lang": lang,
         "method": method,
         "preserve_all_artifacts": str(preserve_all_artifacts).lower(),
     }
+    if batch_id is not None:
+        data["batch_id"] = batch_id
     for attempt in range(max_retries + 1):
         with pdf_path.open("rb") as f:
             files = {"file": (pdf_path.name, f, "application/pdf")}
             resp = requests.post(url, headers=headers, files=files, data=data, timeout=600)
-        body = resp.text.lower()
-        retryable = resp.status_code in {429, 503} or (
-            resp.status_code == 500 and ("database is locked" in body or "sqlite_write_busy" in body)
-        )
         if resp.ok:
             return resp.json()["task_id"]
-        if not retryable or attempt >= max_retries:
+        if not _is_retryable_submit_response(resp) or attempt >= max_retries:
             resp.raise_for_status()
-        retry_after = resp.headers.get("Retry-After")
-        try:
-            delay = float(retry_after) if retry_after is not None else retry_base_seconds * (2**attempt)
-        except ValueError:
-            delay = retry_base_seconds * (2**attempt)
-        delay = min(max(delay, 0.0), 30.0)
+        delay = _retry_delay_seconds(resp, attempt, retry_base_seconds)
         log(f"Transient submit failure HTTP {resp.status_code}; retry {attempt + 1}/{max_retries} in {delay:.1f}s")
         time.sleep(delay)
     raise RuntimeError("unreachable submit retry state")
 
 
-def retry_task(base_url: str, token: str, task_id: str) -> None:
+def retry_task(base_url: str, token: Optional[str], task_id: str, *, api_key: Optional[str] = None) -> None:
     """Retry a failed task via API."""
     url = f"{base_url}/api/v1/tasks/{task_id}/retry"
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = build_auth_headers(token, api_key)
     resp = requests.post(url, headers=headers, timeout=30)
     resp.raise_for_status()
 
 
 def poll_task(
     base_url: str,
-    token: str,
+    token: Optional[str],
     task_id: str,
     poll_interval: int,
     timeout_sec: int,
+    *,
+    api_key: Optional[str] = None,
 ) -> dict:
     """Poll task until completed/failed or timeout."""
     url = f"{base_url}/api/v1/tasks/{task_id}"
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = build_auth_headers(token, api_key)
     start = time.time()
     last_status = None
     while True:
@@ -177,16 +307,18 @@ def normalize_url(base_url: str, url: str) -> Optional[str]:
 
 def download_images(
     base_url: str,
-    token: str,
+    token: Optional[str],
     md_content: str,
     image_dir: Path,
+    *,
+    api_key: Optional[str] = None,
 ) -> None:
     """Download images referenced in markdown content."""
     urls = extract_image_urls(md_content)
     if not urls:
         return
 
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = build_auth_headers(token, api_key)
     safe_mkdir(image_dir)
 
     for url in urls:
@@ -205,8 +337,9 @@ def download_images(
 
 
 def download_task_results(
-    base_url: str, token: str, task_id: str, out_dir: Path,
+    base_url: str, token: Optional[str], task_id: str, out_dir: Path,
     profile: str = "canonical", task_result: Optional[dict] = None,
+    *, api_key: Optional[str] = None,
 ) -> None:
     """Validate a staged archive before replacing any existing result directory."""
     safe_mkdir(out_dir.parent)
@@ -221,7 +354,7 @@ def download_task_results(
         archive_path = Path(temporary) / "download.zip"
         with requests.get(
             f"{base_url}/api/v1/tasks/{task_id}/download",
-            headers={"Authorization": f"Bearer {token}"},
+            headers=build_auth_headers(token, api_key),
             params={"profile": profile}, timeout=3600, stream=True,
         ) as response:
             response.raise_for_status()
@@ -271,14 +404,18 @@ def save_result(
     out_dir: Path,
     task_result: dict,
     base_url: str,
-    token: str,
+    token: Optional[str],
     download_results: bool,
     preserve_all_artifacts: bool = False,
+    *,
+    api_key: Optional[str] = None,
 ) -> None:
     """Save task result files into output directory."""
     if download_results:
+        dl_kwargs = {"api_key": api_key} if api_key else {}
         download_task_results(base_url, token, task_result["task_id"], out_dir,
-                              "all" if preserve_all_artifacts else "canonical", task_result)
+                              "all" if preserve_all_artifacts else "canonical", task_result,
+                              **dl_kwargs)
         return
     safe_mkdir(out_dir)
 
@@ -460,6 +597,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--username", default=os.environ.get("TIANSHU_USER"), help="Login username")
     parser.add_argument("--password", default=os.environ.get("TIANSHU_PASS"), help="Login password")
     parser.add_argument("--token", default=os.environ.get("TIANSHU_TOKEN"), help="Bearer token (skip login if provided)")
+    parser.add_argument("--api-key", default=os.environ.get("TIANSHU_API_KEY"), help="API Key sent via X-API-Key header (skip login if provided)")
+    parser.add_argument("--batch-name", default=None, help="Create a server-side batch via POST /api/v1/batches and attach batch_id")
+    parser.add_argument("--local-zero-copy", action="store_true", help="Submit local paths via POST /api/v1/tasks/submit-local instead of HTTP upload")
+    parser.add_argument("--link-mode", choices=("hardlink", "reference"), default="hardlink", help="Staging mode for --local-zero-copy (default: hardlink)")
     parser.add_argument("--backend", default="hybrid-auto-engine", help="Backend name")
     parser.add_argument("--lang", default="auto", help="Language")
     parser.add_argument("--method", default="auto", help="Method: auto/txt/ocr")
@@ -604,11 +745,41 @@ def main(argv=None) -> int:
     identity = version.json()
     if not isinstance(identity, dict) or identity.get("service") != "mineru-tianshu":
         raise ValueError("The API endpoint is not MinerU Tianshu")
+    api_key = args.api_key
     token = args.token
-    if not token:
+    if not api_key and not token:
         if not args.username or not args.password:
-            raise ValueError("Provide --token or --username/--password (TIANSHU_TOKEN or TIANSHU_USER/TIANSHU_PASS)")
+            raise ValueError(
+                "Provide --api-key, --token, or --username/--password "
+                "(TIANSHU_API_KEY, TIANSHU_TOKEN, or TIANSHU_USER/TIANSHU_PASS)"
+            )
         token = login(base_url, args.username, args.password)
+
+    batch_id: Optional[str] = None
+    if args.batch_name:
+        batch_id = create_batch(
+            base_url,
+            token,
+            args.batch_name,
+            source_root=str(input_root),
+            output_root=str(output_root),
+            default_options={
+                "backend": args.backend,
+                "lang": args.lang,
+                "method": args.method,
+                "preserve_all_artifacts": args.download_all_artifacts,
+            },
+            api_key=api_key,
+        )
+        if batch_id:
+            log(f"Created server batch '{args.batch_name}' -> {batch_id}")
+
+    auth_kwargs = {"api_key": api_key} if api_key else {}
+    submit_kwargs = {}
+    if api_key:
+        submit_kwargs["api_key"] = api_key
+    if batch_id is not None:
+        submit_kwargs["batch_id"] = batch_id
 
     def checkpoint():
         save_tasks(tasks_file, tasks)
@@ -638,9 +809,23 @@ def main(argv=None) -> int:
             if item.get("task_id"):
                 continue
             try:
-                item["task_id"] = submit_task(base_url, token, Path(item["pdf_path"]), args.backend,
-                                              args.lang, args.method, args.download_all_artifacts,
-                                              args.submit_max_retries, args.submit_retry_base_seconds)
+                if args.local_zero_copy:
+                    item["task_id"] = submit_local_task(
+                        base_url, token, Path(item["pdf_path"]), args.backend,
+                        args.lang, args.method, args.download_all_artifacts,
+                        args.submit_max_retries, args.submit_retry_base_seconds,
+                        link_mode=args.link_mode,
+                        **submit_kwargs,
+                    )
+                else:
+                    item["task_id"] = submit_task(
+                        base_url, token, Path(item["pdf_path"]), args.backend,
+                        args.lang, args.method, args.download_all_artifacts,
+                        args.submit_max_retries, args.submit_retry_base_seconds,
+                        **submit_kwargs,
+                    )
+                if batch_id is not None:
+                    item["batch_id"] = batch_id
                 item.update(status="pending", submitted_at=datetime.now().isoformat(), error=None)
                 log(f"Submitted: {item['relative_path']} -> {item['task_id']}")
             except Exception as exc:
@@ -656,10 +841,10 @@ def main(argv=None) -> int:
             phase = "query_failed"
             try:
                 while True:
-                    result = poll_task(base_url, token, item["task_id"], args.poll_interval, args.timeout)
+                    result = poll_task(base_url, token, item["task_id"], args.poll_interval, args.timeout, **auth_kwargs)
                     if result["status"] == "completed":
                         phase = "download_failed"
-                        save_result(Path(item["output_dir"]), result, base_url, token, True, args.download_all_artifacts)
+                        save_result(Path(item["output_dir"]), result, base_url, token, True, args.download_all_artifacts, **auth_kwargs)
                         item.update(status="completed", completed_at=datetime.now().isoformat(),
                                     duration_sec=round(time.monotonic() - start, 2), error=None)
                         checkpoint()
@@ -670,7 +855,7 @@ def main(argv=None) -> int:
                     checkpoint()
                     if attempts >= args.max_retries:
                         break
-                    retry_task(base_url, token, item["task_id"])
+                    retry_task(base_url, token, item["task_id"], **auth_kwargs)
                     attempts += 1
                     item["retry_count"] += 1
                     item["status"] = "pending"

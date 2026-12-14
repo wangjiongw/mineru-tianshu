@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
     echo '用法: bash scripts/submit.sh http://部署地址:API端口 [batch_parse_pdfs.py 的附加参数]'
     echo '默认递归提交 input/，下载标准结果到 output/，自动续跑，成功后归档并移除输入 PDF/Word，全程不使用代理。'
-    echo '地址为天枢 API 地址，不是 vLLM 地址。认证使用 TIANSHU_USER/PASS/TOKEN，未配置时交互输入。'
+    echo '地址为天枢 API 地址，不是 vLLM 地址。认证使用 TIANSHU_API_KEY/TOKEN 或 TIANSHU_USER/PASS，未配置时交互输入。'
 }
 if [[ "${1:-}" == '-h' || "${1:-}" == '--help' ]]; then
     usage
@@ -30,12 +30,12 @@ PYTHON_BIN="${PYTHON_BIN:-/data/miniconda3/envs/mineru/bin/python}"
 CLI_AUTH=false
 for argument in "$@"; do
     case "$argument" in
-        --token|--token=*|--username|--username=*|--password|--password=*|--help|-h) CLI_AUTH=true ;;
+        --api-key|--api-key=*|--token|--token=*|--username|--username=*|--password|--password=*|--help|-h) CLI_AUTH=true ;;
     esac
 done
-if [[ "$CLI_AUTH" == false && -z "${TIANSHU_TOKEN:-}" && ( -z "${TIANSHU_USER:-}" || -z "${TIANSHU_PASS:-}" ) ]]; then
+if [[ "$CLI_AUTH" == false && -z "${TIANSHU_API_KEY:-}" && -z "${TIANSHU_TOKEN:-}" && ( -z "${TIANSHU_USER:-}" || -z "${TIANSHU_PASS:-}" ) ]]; then
     if [[ ! -t 0 ]]; then
-        echo '非交互运行请设置 TIANSHU_TOKEN，或 TIANSHU_USER 和 TIANSHU_PASS。' >&2
+        echo '非交互运行请设置 TIANSHU_API_KEY、TIANSHU_TOKEN，或 TIANSHU_USER 和 TIANSHU_PASS。' >&2
         exit 2
     fi
     if [[ -z "${TIANSHU_USER:-}" ]]; then
