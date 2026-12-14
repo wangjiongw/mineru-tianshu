@@ -30,9 +30,13 @@ backend/test.md
 *.pt
 *.pth
 
-# Output files
-output/
+# Input / Output test data and parse results
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
 *_output/
+reports/
 
 # Environment
 .env
