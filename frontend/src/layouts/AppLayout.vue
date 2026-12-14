@@ -351,6 +351,7 @@ import type { SupportLocale } from '@/locales'
 import {
   LayoutDashboard,
   ListTodo,
+  Layers,
   Upload,
   Settings,
   Menu,
@@ -383,6 +384,7 @@ const langMenuRef = ref<HTMLElement | null>(null)
 const navItems = [
   { i18nKey: 'nav.dashboard', path: '/', icon: LayoutDashboard },
   { i18nKey: 'nav.taskList', path: '/tasks', icon: ListTodo },
+  { i18nKey: 'nav.batches', path: '/batches', icon: Layers },
   { i18nKey: 'nav.submitTask', path: '/tasks/submit', icon: Upload },
   { i18nKey: 'nav.queueManagement', path: '/queue', icon: Settings },
   { i18nKey: 'nav.apiDocs', path: '/api-docs', icon: BookOpen },

@@ -125,21 +125,47 @@ export async function downloadTaskArtifacts(taskId: string): Promise<{ blob: Blo
 }
 
 /**
- * 取消任务
+ * 取消任务（支持 pending / paused 直接取消，processing 触发实时中止，父任务级联取消子任务）
  */
 export async function cancelTask(taskId: string): Promise<ApiResponse> {
-  const response = await apiClient.delete<ApiResponse>(`/api/v1/tasks/${taskId}`)
+  const response = await apiClient.post<ApiResponse>(`/api/v1/tasks/${taskId}/cancel`)
   return response.data
 }
 
 /**
- * 获取任务列表 (支持分页、搜索、筛选)
+ * 获取任务列表 (支持分页、搜索、筛选、顶层任务过滤及父任务子任务查询)
  */
 export async function listTasks(params: TaskQueryParams): Promise<TaskListResponse> {
+  const queryParams: Record<string, any> = {}
+  if (params.page !== undefined) queryParams.page = params.page
+  if (params.page_size !== undefined) queryParams.page_size = params.page_size
+  if (params.status) queryParams.status = params.status
+  if (params.backend) queryParams.backend = params.backend
+  if (params.search) queryParams.search = params.search
+  if (params.top_level_only !== undefined) queryParams.top_level_only = params.top_level_only
+  if (params.parent_task_id) queryParams.parent_task_id = params.parent_task_id
+  if (params.batch_id) queryParams.batch_id = params.batch_id
+
   const response = await apiClient.get<TaskListResponse>('/api/v1/queue/tasks', {
-    params,
+    params: queryParams,
   })
   return response.data
+}
+
+/**
+ * 获取指定父任务的子任务列表
+ */
+export async function listChildTasks(
+  parentTaskId: string,
+  page: number = 1,
+  pageSize: number = 100
+): Promise<TaskListResponse> {
+  return listTasks({
+    parent_task_id: parentTaskId,
+    top_level_only: false,
+    page,
+    page_size: pageSize,
+  })
 }
 
 // =================================================================

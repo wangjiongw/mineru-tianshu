@@ -40,6 +40,12 @@ const router = createRouter({
           meta: { title: '任务列表' }
         },
         {
+          path: 'batches',
+          name: 'batch-list',
+          component: () => import('@/views/BatchList.vue'),
+          meta: { title: '批次管理' }
+        },
+        {
           path: 'tasks/submit',
           name: 'task-submit',
           component: () => import('@/views/TaskSubmit.vue'),

@@ -10,6 +10,18 @@
       </div>
       
       <div class="flex flex-wrap items-center gap-3">
+        <!-- 仅顶层任务开关（默认开启） -->
+        <label
+          class="flex items-center cursor-pointer bg-white px-3 py-2 rounded-lg border border-gray-200 shadow-sm hover:bg-gray-50 transition-colors"
+          :title="$t('task.topLevelOnlyHint')"
+        >
+          <input type="checkbox" v-model="topLevelOnly" @change="handleTopLevelToggle" class="sr-only" />
+          <div class="relative w-8 h-4 transition-colors rounded-full" :class="topLevelOnly ? 'bg-primary-600' : 'bg-gray-300'">
+            <div class="absolute left-0.5 top-0.5 w-3 h-3 bg-white rounded-full transition-transform shadow-sm" :class="topLevelOnly ? 'translate-x-4' : 'translate-x-0'"></div>
+          </div>
+          <span class="ml-2 text-xs font-medium text-gray-700 select-none">{{ $t('task.topLevelOnly') }}</span>
+        </label>
+
         <label class="flex items-center cursor-pointer bg-white px-3 py-2 rounded-lg border border-gray-200 shadow-sm hover:bg-gray-50 transition-colors" :title="$t('common.autoRefreshLabel')">
           <input type="checkbox" v-model="autoRefresh" class="sr-only">
           <div class="relative w-8 h-4 transition-colors rounded-full" :class="autoRefresh ? 'bg-green-500' : 'bg-gray-300'">
@@ -56,7 +68,9 @@
             >
               <option value="">{{ $t('task.allStatus') }}</option>
               <option value="pending">{{ $t('status.pending') }}</option>
-              <option value="paused">{{ $t('status.paused') }}</option> <option value="processing">{{ $t('status.processing') }}</option>
+              <option value="paused">{{ $t('status.paused') }}</option>
+              <option value="processing">{{ $t('status.processing') }}</option>
+              <option value="merging">{{ $t('status.merging') }}</option>
               <option value="completed">{{ $t('status.completed') }}</option>
               <option value="failed">{{ $t('status.failed') }}</option>
               <option value="cancelled">{{ $t('status.cancelled') }}</option>
@@ -170,132 +184,278 @@
             </tr>
           </thead>
           <tbody class="bg-white divide-y divide-gray-100">
-            <tr
-              v-for="task in tasks"
-              :key="task.task_id"
-              :class="{'bg-primary-50/20': selectedTasks.includes(task.task_id)}"
-              class="hover:bg-gray-50 transition-colors group"
-            >
-              <td class="px-6 py-4 whitespace-nowrap">
-                <input
-                  v-model="selectedTasks"
-                  :value="task.task_id"
-                  type="checkbox"
-                  class="rounded border-gray-300 text-primary-600 focus:ring-primary-500 w-4 h-4 cursor-pointer transition-colors"
-                >
-              </td>
-              <td class="px-6 py-4">
-                <div class="flex items-start">
-                  <div class="p-2.5 bg-gray-100 rounded-xl mr-3 group-hover:bg-white group-hover:shadow-md group-hover:text-primary-600 transition-all text-gray-500">
-                    <FileText class="w-5 h-5" />
+            <template v-for="task in tasks" :key="task.task_id">
+              <tr
+                :class="{'bg-primary-50/20': selectedTasks.includes(task.task_id)}"
+                class="hover:bg-gray-50 transition-colors group"
+              >
+                <td class="px-6 py-4 whitespace-nowrap">
+                  <div class="flex items-center gap-2">
+                    <input
+                      v-model="selectedTasks"
+                      :value="task.task_id"
+                      type="checkbox"
+                      class="rounded border-gray-300 text-primary-600 focus:ring-primary-500 w-4 h-4 cursor-pointer transition-colors"
+                    >
+                    <button
+                      v-if="isParentTask(task)"
+                      @click="toggleSubtasks(task)"
+                      class="p-1 rounded-md text-gray-400 hover:text-primary-600 hover:bg-primary-50 transition-colors"
+                      :title="expandedParents[task.task_id] ? $t('task.collapseSubtasks') : $t('task.expandSubtasks')"
+                    >
+                      <ChevronDown
+                        v-if="expandedParents[task.task_id]"
+                        class="w-4 h-4 text-primary-600"
+                      />
+                      <ChevronRight v-else class="w-4 h-4" />
+                    </button>
                   </div>
-                  <div class="min-w-0">
-                    <div class="text-sm font-semibold text-gray-900 truncate max-w-[200px] sm:max-w-[280px]" :title="task.file_name">
-                      {{ task.file_name }}
+                </td>
+                <td class="px-6 py-4">
+                  <div class="flex items-start">
+                    <div class="p-2.5 bg-gray-100 rounded-xl mr-3 group-hover:bg-white group-hover:shadow-md group-hover:text-primary-600 transition-all text-gray-500">
+                      <GitBranch v-if="isParentTask(task)" class="w-5 h-5 text-primary-600" />
+                      <FileText v-else class="w-5 h-5" />
                     </div>
-                    <div class="flex items-center mt-1 space-x-2">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2">
+                        <div class="text-sm font-semibold text-gray-900 truncate max-w-[200px] sm:max-w-[280px]" :title="task.file_name">
+                          {{ task.file_name }}
+                        </div>
+                        <button
+                          v-if="isParentTask(task)"
+                          @click="toggleSubtasks(task)"
+                          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors flex-shrink-0"
+                        >
+                          <GitBranch class="w-3 h-3" />
+                          <span>{{ formatSubtaskSummary(task) }}</span>
+                        </button>
+                      </div>
+                      <div class="flex flex-wrap items-center mt-1 gap-2">
                         <span class="text-xs text-gray-400 font-mono bg-gray-50 px-1.5 py-0.5 rounded border border-gray-100">
-                         {{ task.task_id.slice(0, 8) }}
+                          {{ task.task_id.slice(0, 8) }}
                         </span>
                         <button @click="copyToClipboard(task.task_id)" class="opacity-0 group-hover:opacity-100 transition-opacity text-gray-400 hover:text-primary-600" :title="$t('common.copy')">
                           <Copy class="w-3 h-3" />
                         </button>
+                        <span
+                          v-if="task.parent_task_id"
+                          class="text-[11px] font-mono text-gray-400 bg-gray-50 px-1.5 py-0.5 rounded border border-gray-100"
+                          :title="`Parent: ${task.parent_task_id}`"
+                        >
+                          ↳ {{ task.parent_task_id.slice(0, 8) }}
+                        </span>
+                      </div>
+                      <!-- 父任务子任务进度条 -->
+                      <div v-if="isParentTask(task) && getSubtaskTotal(task) > 0" class="mt-2 max-w-[220px]">
+                        <div class="w-full h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                          <div
+                            class="h-full bg-indigo-500 rounded-full transition-all duration-300"
+                            :style="{ width: getSubtaskPercent(task) + '%' }"
+                          ></div>
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
-              </td>
-              <td class="px-6 py-4 whitespace-nowrap">
-                <StatusBadge :status="task.status" />
-                <div v-if="task.result_path === 'CLEARED'" class="mt-1">
+                </td>
+                <td class="px-6 py-4 whitespace-nowrap">
+                  <StatusBadge :status="task.status" />
+                  <div v-if="task.result_path === 'CLEARED'" class="mt-1">
                     <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-100 text-gray-500">
                       <Eraser class="w-3 h-3 mr-1" />
                       {{ $t('status.cleared') }}
                     </span>
-                </div>
-              </td>
-              <td class="px-6 py-4 whitespace-nowrap">
-                <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-gray-100 text-gray-700 border border-gray-200">
-                  {{ formatBackendName(task.backend) }}
-                </span>
-              </td>
-              <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                <div class="flex flex-col">
-                  <span class="text-gray-900 font-medium">{{ formatRelativeTime(task.created_at) }}</span>
-                  <span v-if="task.completed_at" class="text-xs text-gray-400 mt-0.5 flex items-center">
-                    <Clock class="w-3 h-3 mr-1" />
-                    {{ formatDuration(task.created_at, task.completed_at) }}
+                  </div>
+                </td>
+                <td class="px-6 py-4 whitespace-nowrap">
+                  <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-gray-100 text-gray-700 border border-gray-200">
+                    {{ formatBackendName(task.backend) }}
                   </span>
-                </div>
-              </td>
-              
-              <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                <div class="flex items-center justify-end gap-1 opacity-80 group-hover:opacity-100 transition-opacity">
-                  
-                  <router-link
-                    :to="`/tasks/${task.task_id}`"
-                    class="btn-icon text-gray-500 hover:text-primary-600 hover:bg-primary-50"
-                    :title="$t('task.viewDetail')"
-                  >
-                    <Eye class="w-4 h-4" />
-                  </router-link>
-                  
-                  <button
-                    v-if="task.status === 'pending'"
-                    @click="handleAction('pause', task)"
-                    :disabled="isActionLoading(task.task_id)"
-                    class="btn-icon text-amber-500 hover:text-amber-600 hover:bg-amber-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                    :title="$t('task.pauseTask')"
-                  >
-                    <RefreshCw v-if="isActionLoading(task.task_id, 'pause')" class="w-4 h-4 animate-spin" />
-                    <Pause v-else class="w-4 h-4" />
-                  </button>
+                </td>
+                <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                  <div class="flex flex-col">
+                    <span class="text-gray-900 font-medium">{{ formatRelativeTime(task.created_at) }}</span>
+                    <span v-if="task.completed_at" class="text-xs text-gray-400 mt-0.5 flex items-center">
+                      <Clock class="w-3 h-3 mr-1" />
+                      {{ formatDuration(task.created_at, task.completed_at) }}
+                    </span>
+                  </div>
+                </td>
 
-                  <button
-                    v-if="task.status === 'paused'"
-                    @click="handleAction('resume', task)"
-                    :disabled="isActionLoading(task.task_id)"
-                    class="btn-icon text-green-500 hover:text-green-600 hover:bg-green-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                    :title="$t('task.resumeTask')"
-                  >
-                    <RefreshCw v-if="isActionLoading(task.task_id, 'resume')" class="w-4 h-4 animate-spin" />
-                    <Play v-else class="w-4 h-4" />
-                  </button>
+                <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                  <div class="flex items-center justify-end gap-1 opacity-80 group-hover:opacity-100 transition-opacity">
+                    <router-link
+                      :to="`/tasks/${task.task_id}`"
+                      class="btn-icon text-gray-500 hover:text-primary-600 hover:bg-primary-50"
+                      :title="$t('task.viewDetail')"
+                    >
+                      <Eye class="w-4 h-4" />
+                    </router-link>
 
-                  <button
-                    v-if="task.status === 'failed'"
-                    @click="handleAction('retry', task)"
-                    :disabled="isActionLoading(task.task_id)"
-                    class="btn-icon text-blue-500 hover:text-blue-600 hover:bg-blue-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                    :title="$t('task.retryTask')"
-                  >
-                    <RefreshCw v-if="isActionLoading(task.task_id, 'retry')" class="w-4 h-4 animate-spin" />
-                    <RotateCw v-else class="w-4 h-4" />
-                  </button>
+                    <button
+                      v-if="task.status === 'pending'"
+                      @click="handleAction('pause', task)"
+                      :disabled="isActionLoading(task.task_id)"
+                      class="btn-icon text-amber-500 hover:text-amber-600 hover:bg-amber-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                      :title="$t('task.pauseTask')"
+                    >
+                      <RefreshCw v-if="isActionLoading(task.task_id, 'pause')" class="w-4 h-4 animate-spin" />
+                      <Pause v-else class="w-4 h-4" />
+                    </button>
 
-                  <button
-                    v-if="['completed', 'failed'].includes(task.status) && task.result_path !== 'CLEARED'"
-                    @click="handleAction('clearCache', task)"
-                    :disabled="isActionLoading(task.task_id)"
-                    class="btn-icon text-orange-400 hover:text-orange-500 hover:bg-orange-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                    :title="$t('task.clearCache')"
-                  >
-                    <RefreshCw v-if="isActionLoading(task.task_id, 'clearCache')" class="w-4 h-4 animate-spin" />
-                    <Eraser v-else class="w-4 h-4" />
-                  </button>
-                  
-                  <button
-                    v-if="['pending', 'processing'].includes(task.status)"
-                    @click="handleAction('cancel', task)"
-                    :disabled="isActionLoading(task.task_id)"
-                    class="btn-icon text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed"
-                    :title="$t('task.cancelTask')"
-                  >
-                    <RefreshCw v-if="isActionLoading(task.task_id, 'cancel')" class="w-4 h-4 animate-spin" />
-                    <XCircle v-else class="w-4 h-4" />
-                  </button>
-                </div>
-              </td>
-            </tr>
+                    <button
+                      v-if="task.status === 'paused'"
+                      @click="handleAction('resume', task)"
+                      :disabled="isActionLoading(task.task_id)"
+                      class="btn-icon text-green-500 hover:text-green-600 hover:bg-green-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                      :title="$t('task.resumeTask')"
+                    >
+                      <RefreshCw v-if="isActionLoading(task.task_id, 'resume')" class="w-4 h-4 animate-spin" />
+                      <Play v-else class="w-4 h-4" />
+                    </button>
+
+                    <button
+                      v-if="task.status === 'failed'"
+                      @click="handleAction('retry', task)"
+                      :disabled="isActionLoading(task.task_id)"
+                      class="btn-icon text-blue-500 hover:text-blue-600 hover:bg-blue-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                      :title="$t('task.retryTask')"
+                    >
+                      <RefreshCw v-if="isActionLoading(task.task_id, 'retry')" class="w-4 h-4 animate-spin" />
+                      <RotateCw v-else class="w-4 h-4" />
+                    </button>
+
+                    <button
+                      v-if="['completed', 'failed'].includes(task.status) && task.result_path !== 'CLEARED'"
+                      @click="handleAction('clearCache', task)"
+                      :disabled="isActionLoading(task.task_id)"
+                      class="btn-icon text-orange-400 hover:text-orange-500 hover:bg-orange-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                      :title="$t('task.clearCache')"
+                    >
+                      <RefreshCw v-if="isActionLoading(task.task_id, 'clearCache')" class="w-4 h-4 animate-spin" />
+                      <Eraser v-else class="w-4 h-4" />
+                    </button>
+
+                    <button
+                      v-if="['pending', 'processing', 'paused'].includes(task.status)"
+                      @click="handleAction('cancel', task)"
+                      :disabled="isActionLoading(task.task_id)"
+                      class="btn-icon text-gray-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                      :title="$t('task.cancelTask')"
+                    >
+                      <RefreshCw v-if="isActionLoading(task.task_id, 'cancel')" class="w-4 h-4 animate-spin" />
+                      <XCircle v-else class="w-4 h-4" />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+
+              <!-- 展开的子任务树列表 -->
+              <tr v-if="expandedParents[task.task_id]" class="bg-indigo-50/30">
+                <td colspan="6" class="px-6 py-4">
+                  <div class="pl-6 border-l-2 border-indigo-300">
+                    <div class="flex items-center justify-between mb-3">
+                      <div class="flex items-center gap-2 text-xs font-semibold text-indigo-900">
+                        <GitBranch class="w-4 h-4 text-indigo-600" />
+                        <span>{{ $t('task.subtasks') }} ({{ (childTasksMap[task.task_id] || []).length }})</span>
+                      </div>
+                      <button
+                        @click="loadChildTasks(task.task_id)"
+                        :disabled="childTasksLoading[task.task_id]"
+                        class="inline-flex items-center text-xs text-indigo-600 hover:text-indigo-800 font-medium"
+                      >
+                        <RefreshCw :class="{ 'animate-spin': childTasksLoading[task.task_id] }" class="w-3.5 h-3.5 mr-1" />
+                        {{ $t('common.refresh') }}
+                      </button>
+                    </div>
+
+                    <div v-if="childTasksLoading[task.task_id]" class="py-4 flex justify-center">
+                      <LoadingSpinner size="sm" :text="$t('task.loadingSubtasks')" />
+                    </div>
+
+                    <div
+                      v-else-if="!childTasksMap[task.task_id] || childTasksMap[task.task_id].length === 0"
+                      class="py-3 text-xs text-gray-400"
+                    >
+                      {{ $t('task.noSubtasks') }}
+                    </div>
+
+                    <div v-else class="bg-white rounded-xl border border-indigo-100 overflow-hidden shadow-xs">
+                      <table class="min-w-full divide-y divide-gray-100 text-xs">
+                        <thead class="bg-gray-50/80">
+                          <tr>
+                            <th class="px-4 py-2 text-left font-semibold text-gray-500">{{ $t('task.fileName') }}</th>
+                            <th class="px-4 py-2 text-left font-semibold text-gray-500 w-28">{{ $t('task.status') }}</th>
+                            <th class="px-4 py-2 text-left font-semibold text-gray-500 w-32">{{ $t('task.workerId') }}</th>
+                            <th class="px-4 py-2 text-left font-semibold text-gray-500 w-36">{{ $t('task.timeInfo') }}</th>
+                            <th class="px-4 py-2 text-right font-semibold text-gray-500 w-28">{{ $t('task.actions') }}</th>
+                          </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">
+                          <tr v-for="child in childTasksMap[task.task_id]" :key="child.task_id" class="hover:bg-gray-50">
+                            <td class="px-4 py-2.5">
+                              <div class="flex items-center gap-2">
+                                <span class="font-medium text-gray-800 truncate max-w-[260px]" :title="child.file_name">
+                                  {{ child.file_name }}
+                                </span>
+                                <span
+                                  v-if="child.start_page != null && child.end_page != null"
+                                  class="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 font-mono text-[10px]"
+                                >
+                                  {{ $t('task.pageRangeBadge', { start: child.start_page, end: child.end_page }) }}
+                                </span>
+                              </div>
+                              <div class="text-[11px] text-gray-400 font-mono mt-0.5">{{ child.task_id.slice(0, 8) }}</div>
+                            </td>
+                            <td class="px-4 py-2.5 whitespace-nowrap">
+                              <StatusBadge :status="child.status" />
+                            </td>
+                            <td class="px-4 py-2.5 whitespace-nowrap font-mono text-gray-500">
+                              {{ child.worker_id || '-' }}
+                            </td>
+                            <td class="px-4 py-2.5 whitespace-nowrap text-gray-500">
+                              <div>{{ formatRelativeTime(child.created_at) }}</div>
+                              <div v-if="child.completed_at" class="text-gray-400">
+                                {{ formatDuration(child.created_at, child.completed_at) }}
+                              </div>
+                            </td>
+                            <td class="px-4 py-2.5 whitespace-nowrap text-right">
+                              <div class="inline-flex items-center gap-1">
+                                <router-link
+                                  :to="`/tasks/${child.task_id}`"
+                                  class="btn-icon text-gray-500 hover:text-primary-600 hover:bg-primary-50"
+                                  :title="$t('task.viewDetail')"
+                                >
+                                  <Eye class="w-3.5 h-3.5" />
+                                </router-link>
+                                <button
+                                  v-if="child.status === 'failed'"
+                                  @click="handleAction('retry', child, task.task_id)"
+                                  :disabled="isActionLoading(child.task_id)"
+                                  class="btn-icon text-blue-500 hover:text-blue-600 hover:bg-blue-50"
+                                  :title="$t('task.retryTask')"
+                                >
+                                  <RotateCw class="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  v-if="['pending', 'processing', 'paused'].includes(child.status)"
+                                  @click="handleAction('cancel', child, task.task_id)"
+                                  :disabled="isActionLoading(child.task_id)"
+                                  class="btn-icon text-gray-400 hover:text-red-600 hover:bg-red-50"
+                                  :title="$t('task.cancelTask')"
+                                >
+                                  <XCircle class="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -339,17 +499,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useTaskStore } from '@/stores/taskStore'
+import { taskApi } from '@/api'
 import { useI18n } from 'vue-i18n'
 import { formatRelativeTime, formatBackendName, formatDuration } from '@/utils/format'
+import { showToast } from '@/utils/toast'
 import StatusBadge from '@/components/StatusBadge.vue'
 import LoadingSpinner from '@/components/LoadingSpinner.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import {
   Search, RefreshCw, Plus, FileText, Eye, FileQuestion,
   ChevronLeft, ChevronRight, Filter, Server, CheckSquare,
-  XCircle, Copy, Trash2, Play, Pause, RotateCw, Eraser, List, Clock, ChevronDown
+  XCircle, Copy, Trash2, Play, Pause, RotateCw, Eraser, List, Clock, ChevronDown,
+  GitBranch,
 } from 'lucide-vue-next'
 import type { TaskStatus, Backend, Task } from '@/api/types'
 
@@ -363,7 +526,72 @@ const tasks = computed(() => taskStore.tasks)
 const total = computed(() => taskStore.total)
 const loading = ref(false)
 const autoRefresh = ref(false)
+const topLevelOnly = ref(true)
 let refreshInterval: number | null = null
+
+// 父/子任务展开树状态
+const expandedParents = reactive<Record<string, boolean>>({})
+const childTasksMap = reactive<Record<string, Task[]>>({})
+const childTasksLoading = reactive<Record<string, boolean>>({})
+
+function isParentTask(task: Task): boolean {
+  return Boolean(
+    task.is_parent ||
+    (task.child_count && task.child_count > 0) ||
+    (task.subtask_progress && task.subtask_progress.total > 0)
+  )
+}
+
+function getSubtaskTotal(task: Task): number {
+  return task.subtask_progress?.total ?? task.child_count ?? 0
+}
+
+function getSubtaskCompleted(task: Task): number {
+  return task.subtask_progress?.completed ?? task.child_completed ?? 0
+}
+
+function getSubtaskPercent(task: Task): number {
+  if (task.subtask_progress?.percentage != null) {
+    return Math.min(100, Math.round(task.subtask_progress.percentage))
+  }
+  const tot = getSubtaskTotal(task)
+  if (!tot) return 0
+  return Math.min(100, Math.round((getSubtaskCompleted(task) / tot) * 100))
+}
+
+function formatSubtaskSummary(task: Task): string {
+  const tot = getSubtaskTotal(task)
+  if (tot > 0) {
+    return t('task.subtaskProgress', { completed: getSubtaskCompleted(task), total: tot })
+  }
+  return t('task.parentTaskBadge')
+}
+
+async function loadChildTasks(parentTaskId: string) {
+  childTasksLoading[parentTaskId] = true
+  try {
+    const res = await taskApi.listChildTasks(parentTaskId, 1, 100)
+    childTasksMap[parentTaskId] = res.tasks || []
+  } catch (err: any) {
+    console.error('Failed to load child tasks:', err)
+    showToast({ message: err.response?.data?.detail || t('task.loadFailed'), type: 'error' })
+  } finally {
+    childTasksLoading[parentTaskId] = false
+  }
+}
+
+async function toggleSubtasks(task: Task) {
+  const next = !expandedParents[task.task_id]
+  expandedParents[task.task_id] = next
+  if (next) {
+    await loadChildTasks(task.task_id)
+  }
+}
+
+function handleTopLevelToggle() {
+  currentPage.value = 1
+  refreshTasks(true)
+}
 
 // 操作 Loading 状态管理
 const actionLoading = ref(false)
@@ -411,8 +639,14 @@ async function refreshTasks(forceLoading = false) {
       page_size: pageSize,
       status: filters.value.status || undefined,
       backend: filters.value.backend || undefined,
-      search: filters.value.search || undefined
+      search: filters.value.search || undefined,
+      top_level_only: topLevelOnly.value,
     })
+    // 刷新已展开父任务的子任务列表
+    const expandedIds = Object.keys(expandedParents).filter((id) => expandedParents[id])
+    if (expandedIds.length > 0 && !forceLoading) {
+      await Promise.all(expandedIds.map((id) => loadChildTasks(id)))
+    }
   } catch (error) {
     console.error("Failed to fetch tasks", error)
   } finally {
@@ -460,13 +694,17 @@ function isActionLoading(taskId: string, actionType?: string) {
 /**
  * 统一处理单个任务的操作
  */
-function handleAction(action: 'retry' | 'pause' | 'resume' | 'cancel' | 'clearCache', task: Task) {
+function handleAction(
+  action: 'retry' | 'pause' | 'resume' | 'cancel' | 'clearCache',
+  task: Task,
+  parentTaskId?: string
+) {
   // 设置待执行的 Action
   const execute = async () => {
     actionLoading.value = true
     currentActionTaskId.value = task.task_id
     currentActionType.value = action
-    
+
     try {
       switch (action) {
         case 'retry': await taskStore.retryTask(task.task_id); break;
@@ -475,10 +713,18 @@ function handleAction(action: 'retry' | 'pause' | 'resume' | 'cancel' | 'clearCa
         case 'clearCache': await taskStore.clearTaskCache(task.task_id); break;
         case 'cancel': await taskStore.cancelTask(task.task_id); break;
       }
+      showToast({
+        message: action === 'cancel' ? t('task.cancelSuccess') : t('task.actionSuccess'),
+        type: 'success',
+      })
       await refreshTasks() // 操作后刷新列表
-    } catch (error) {
+      if (parentTaskId && expandedParents[parentTaskId]) {
+        await loadChildTasks(parentTaskId)
+      }
+    } catch (error: any) {
       console.error(`Action ${action} failed:`, error)
-      alert(`Action failed: ${error}`) // 简单提示，建议替换为 Toast
+      const detail = error?.response?.data?.detail || error?.message || t('task.actionFailed')
+      showToast({ message: detail, type: 'error' })
     } finally {
       actionLoading.value = false
       currentActionTaskId.value = null
@@ -496,7 +742,6 @@ function handleAction(action: 'retry' | 'pause' | 'resume' | 'cancel' | 'clearCa
       showConfirmDialog.value = true
       break
     case 'pause':
-      // 暂停通常不需要确认，直接执行，或者也可以加上确认
       pendingAction = execute
       confirmDialogTitle.value = t('task.pauseTask')
       confirmDialogMessage.value = t('task.confirmPause')
@@ -504,7 +749,6 @@ function handleAction(action: 'retry' | 'pause' | 'resume' | 'cancel' | 'clearCa
       showConfirmDialog.value = true
       break
     case 'resume':
-      // 继续通常不需要确认，直接执行
       execute()
       break
     case 'clearCache':
@@ -517,7 +761,8 @@ function handleAction(action: 'retry' | 'pause' | 'resume' | 'cancel' | 'clearCa
     case 'cancel':
       pendingAction = execute
       confirmDialogTitle.value = t('task.cancelTask')
-      confirmDialogMessage.value = t('task.confirmCancel')
+      confirmDialogMessage.value =
+        task.status === 'processing' ? t('task.cancelProcessingWarning') : t('task.confirmCancel')
       confirmDialogType.value = 'danger'
       showConfirmDialog.value = true
       break
@@ -548,16 +793,16 @@ function confirmClearFailed() {
 }
 
 /**
- * 批量取消
+ * 批量取消（支持 pending / processing / paused）
  */
 function batchCancel() {
-  const pendingIds = selectedTasks.value.filter(id => {
+  const cancellableIds = selectedTasks.value.filter(id => {
     const task = tasks.value.find(t => t.task_id === id)
-    return task?.status === 'pending'
+    return task && ['pending', 'processing', 'paused'].includes(task.status)
   })
 
-  if (pendingIds.length === 0) {
-    alert(t('task.noPendingTasksToCancel'))
+  if (cancellableIds.length === 0) {
+    showToast({ message: t('task.noPendingTasksToCancel'), type: 'warning' })
     return
   }
 
@@ -565,20 +810,23 @@ function batchCancel() {
     actionLoading.value = true
     currentActionType.value = 'batchCancel'
     try {
-      for (const id of pendingIds) {
+      for (const id of cancellableIds) {
         await taskStore.cancelTask(id)
       }
       selectedTasks.value = []
       selectAll.value = false
+      showToast({ message: t('task.cancelSuccess'), type: 'success' })
       await refreshTasks(true)
+    } catch (err: any) {
+      showToast({ message: err?.response?.data?.detail || t('task.cancelFailed'), type: 'error' })
     } finally {
       actionLoading.value = false
       currentActionType.value = null
     }
   }
-  
+
   confirmDialogTitle.value = t('task.batchCancel')
-  confirmDialogMessage.value = t('task.confirmBatchCancel', { count: pendingIds.length })
+  confirmDialogMessage.value = t('task.confirmBatchCancel', { count: cancellableIds.length })
   confirmDialogType.value = 'danger'
   showConfirmDialog.value = true
 }
@@ -627,7 +875,8 @@ onUnmounted(() => {
 
 function copyToClipboard(text: string) {
   navigator.clipboard.writeText(text)
-  // 可选：添加 Toast 提示
+    .then(() => showToast({ message: t('task.taskIdCopied'), type: 'success' }))
+    .catch(() => {})
 }
 </script>
 

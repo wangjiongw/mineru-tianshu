@@ -56,7 +56,7 @@ export async function changePassword(data: PasswordChangeRequest): Promise<void>
  * 创建 API Key
  */
 export async function createAPIKey(data: APIKeyCreate): Promise<APIKeyResponse> {
-  const response = await apiClient.post<APIKeyResponse>('/api/v1/auth/apikeys', data)
+  const response = await apiClient.post<APIKeyResponse>('/api/v1/auth/api-keys', data)
   return response.data
 }
 
@@ -64,15 +64,15 @@ export async function createAPIKey(data: APIKeyCreate): Promise<APIKeyResponse> 
  * 获取 API Key 列表
  */
 export async function getAPIKeys(): Promise<APIKeyListResponse> {
-  const response = await apiClient.get<APIKeyListResponse>('/api/v1/auth/apikeys')
+  const response = await apiClient.get<APIKeyListResponse>('/api/v1/auth/api-keys')
   return response.data
 }
 
 /**
- * 删除 API Key
+ * 删除 / 撤销 API Key
  */
 export async function deleteAPIKey(keyId: string): Promise<void> {
-  await apiClient.delete(`/api/v1/auth/apikeys/${keyId}`)
+  await apiClient.delete(`/api/v1/auth/api-keys/${keyId}`)
 }
 
 /**

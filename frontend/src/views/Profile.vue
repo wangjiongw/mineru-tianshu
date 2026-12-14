@@ -172,8 +172,8 @@
       </div>
     </div>
 
-    <!-- API Token 管理 -->
-    <div class="bg-white rounded-lg shadow-md p-6">
+    <!-- 长效 API Key 管理卡片 -->
+    <div class="bg-white rounded-lg shadow-md p-6 border border-gray-100">
       <APIKeyManager />
     </div>
   </div>

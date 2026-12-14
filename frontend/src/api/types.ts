@@ -52,41 +52,59 @@ export interface PasswordChangeRequest {
 // API Key 创建请求
 export interface APIKeyCreate {
   name: string
-  expires_days?: number
+  scopes?: string[]
+  expires_days?: number | null
 }
 
-// API Key 响应
-export interface APIKeyResponse {
+export type ApiKeyCreateRequest = APIKeyCreate
+
+// API Key 创建响应 (POST /api/v1/auth/api-keys)
+export interface ApiKeyCreateResponse {
   key_id: string
+  key_prefix: string
   api_key: string
-  prefix: string
   name: string
+  scopes: string[]
+  expires_at?: string | null
   created_at: string
-  expires_at?: string
+  // 兼容旧字段
+  prefix?: string
 }
+
+export type APIKeyResponse = ApiKeyCreateResponse
 
 // API Key 信息 (列表项)
-export interface APIKeyInfo {
+export interface ApiKeyItem {
   key_id: string
+  key_prefix?: string
+  prefix?: string
   name: string
-  prefix: string
-  is_active: boolean
+  user_id?: string
+  scopes?: string[]
+  is_active?: boolean
+  revoked_at?: string | null
   created_at: string
-  expires_at?: string
-  last_used?: string
+  expires_at?: string | null
+  last_used_at?: string | null
+  last_used?: string | null
 }
 
+export type APIKeyInfo = ApiKeyItem
+
 // API Key 列表响应
-export interface APIKeyListResponse {
-  success: boolean
-  count: number
-  api_keys: APIKeyInfo[]
+export interface ApiKeyListResponse {
+  success?: boolean
+  count?: number
+  keys?: ApiKeyItem[]
+  api_keys?: ApiKeyItem[]
 }
+
+export type APIKeyListResponse = ApiKeyListResponse
 
 // ==================== 任务相关类型 ====================
 
-// 任务状态 (✅ 修复：添加 'paused' 状态)
-export type TaskStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'paused'
+// 任务状态 (支持 paused 和 merging)
+export type TaskStatus = 'pending' | 'processing' | 'merging' | 'completed' | 'failed' | 'cancelled' | 'paused'
 
 // 后端类型
 export type Backend =
@@ -274,6 +292,12 @@ export interface Task {
   retry_count: number
   result_path: string | null | 'CLEARED' // ✅ 修复：支持 'CLEARED' 状态标记
   source_url?: string | null
+  parent_task_id?: string | null
+  batch_id?: string | null
+  page_count?: number | null
+  start_page?: number | null
+  end_page?: number | null
+  chunk_index?: number | null
   is_parent?: boolean
   child_count?: number
   child_completed?: number
@@ -334,6 +358,9 @@ export interface TaskQueryParams {
   status?: string
   backend?: string
   search?: string
+  top_level_only?: boolean
+  parent_task_id?: string
+  batch_id?: string
 }
 
 // 任务列表响应
@@ -376,4 +403,118 @@ export interface SystemConfigUpdateRequest {
   system_logo?: string
   show_github_star?: boolean
   allow_registration?: boolean
+}
+
+// ==================== 批次管理相关类型 ====================
+
+export type BatchStatus =
+  | 'active'
+  | 'pending'
+  | 'processing'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'partial_failed'
+  | 'cancelled'
+  | string
+
+export interface BatchProgress {
+  total: number
+  pending: number
+  processing: number
+  merging: number
+  completed: number
+  failed: number
+  paused: number
+  cancelled: number
+  total_pages?: number | null
+  avg_processing_seconds?: number | null
+}
+
+export interface BatchItem {
+  batch_id: string
+  name: string
+  status: BatchStatus
+  user_id?: string | null
+  source_root?: string | null
+  output_root?: string | null
+  default_options?: Record<string, any> | null
+  created_at: string
+  completed_at?: string | null
+  progress: BatchProgress
+}
+
+export interface CreateBatchRequest {
+  name: string
+  source_root?: string
+  output_root?: string
+  default_options?: Record<string, any>
+}
+
+export interface CreateBatchResponse {
+  success: boolean
+  batch: BatchItem
+  message?: string
+}
+
+export interface BatchListResponse {
+  success: boolean
+  total: number
+  page?: number
+  page_size?: number
+  batches: BatchItem[]
+}
+
+export interface BatchDetailResponse {
+  success: boolean
+  batch: BatchItem
+  tasks?: Task[]
+}
+
+export interface BatchActionResponse {
+  success: boolean
+  message?: string
+  retried_count?: number
+  paused_count?: number
+  resumed_count?: number
+  cancelled_count?: number
+  affected_count?: number
+}
+
+// ==================== Worker 监控与控制类型 ====================
+
+export type WorkerState = 'busy' | 'idle' | 'draining' | 'paused' | 'offline'
+
+export interface WorkerStatus {
+  worker_id?: string
+  worker_index?: number
+  npu_index?: number
+  pid?: number | null
+  port?: number | null
+  vllm_urls?: string[]
+  state: WorkerState
+  draining?: boolean
+  disabled?: boolean
+  current_task_id?: string | null
+  current_file_name?: string | null
+  started_at?: string | null
+  pages_per_min?: number | null
+  build_id?: string | null
+  updated_at?: string | null
+}
+
+export interface WorkerSummary {
+  total: number
+  busy: number
+  idle: number
+  paused: number
+  draining?: number
+  offline: number
+}
+
+export interface WorkerListResponse {
+  success: boolean
+  workers: WorkerStatus[]
+  summary: WorkerSummary
 }
