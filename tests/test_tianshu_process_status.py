@@ -1,4 +1,7 @@
 import os
+import signal
+import sys
+import time
 import subprocess
 import tempfile
 import unittest
@@ -16,10 +19,11 @@ def run_bash(script: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
             "TIANSHU_PROC_ROOT": str(tmp_path / "proc"),
             "INSTANCE_ID": "ignored-instance",
             "TIANSHU_INSTANCE_ID": "pytest-instance",
+            "RUNTIME_CONFIG_DIR": str(tmp_path / "runtime_config"),
         }
     )
     return subprocess.run(
-        ["bash", "-c", f'source "{SCRIPT}"; {script}'],
+        ["bash", "-c", f'source "{SCRIPT}"; port_in_use() {{ return 1; }}; port_listener_pids() {{ :; }}; {script}'],
         cwd=REPO,
         env=env,
         text=True,
@@ -32,7 +36,7 @@ def run_bash(script: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
 def fake_proc(tmp_path: Path, pid: int, state: str, argv: list[str]) -> None:
     proc_dir = tmp_path / "proc" / str(pid)
     proc_dir.mkdir(parents=True)
-    (proc_dir / "status").write_text(f"Name:\ttest\nState:\t{state} (test)\n")
+    (proc_dir / "status").write_text(f"Name:\ttest\nState:\t{state} (test)\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n")
     (proc_dir / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
     instance_dir = "/share/wangjiong/databases/mineru_database/pytest-instance"
     environ = {
@@ -1159,6 +1163,291 @@ class TianshuProcessStatusTests(unittest.TestCase):
         text = SCRIPT.read_text(encoding="utf-8")
         cmd_status = text[text.index("cmd_status()"):text.index("cmd_logs()")]
         self.assertIn("status_versions || failed=1", cmd_status)
+
+
+    def test_count_config_generates_active_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('MINERU_ACTIVE_INSTANCE_INDICES=""; VLLM_NUM_INSTANCES=2; WORKER_NUM_INSTANCES=""; normalize_instance_config && printf "%s/%s/%s" "$MINERU_ACTIVE_INSTANCE_INDICES" "$VLLM_NUM_INSTANCES" "$WORKER_NUM_INSTANCES"', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "0,1/2/2")
+
+    def test_sparse_ids_infer_capacity_without_renumbering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('MINERU_ACTIVE_INSTANCE_INDICES=1,3,7; VLLM_NUM_INSTANCES=""; WORKER_NUM_INSTANCES=""; normalize_instance_config && printf "%s/%s/%s\n" "$MINERU_ACTIVE_INSTANCE_INDICES" "$VLLM_NUM_INSTANCES" "$WORKER_NUM_INSTANCES"; worker_vllm_api_list 7', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('1,3,7/8/8', result.stdout)
+        self.assertIn('30032/v1', result.stdout)
+
+    def test_invalid_id_combinations_and_counts_are_rejected(self) -> None:
+        for ids, count, workers in [('1,1', '4', '4'), ('0,4', '4', '4'), ('1,,2', '', ''), ('-1', '', ''), ('08', '', ''), ('', '2', '4'), ('', 'zero', '')]:
+            with self.subTest(ids=ids, count=count), tempfile.TemporaryDirectory() as tmp:
+                result = run_bash(f'MINERU_ACTIVE_INSTANCE_INDICES="{ids}"; VLLM_NUM_INSTANCES="{count}"; WORKER_NUM_INSTANCES="{workers}"; normalize_instance_config', Path(tmp))
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_vllm_discovery_unique_multiple_and_explicit_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'tianshu.sh'
+            fixture.write_text(SCRIPT.read_text().replace('/usr/local/python*/bin/vllm', f'{root}/python*/bin/vllm'))
+            first = root / 'python3.12/bin/vllm'
+            first.parent.mkdir(parents=True)
+            first.write_text('#!/bin/sh\nexit 0\n')
+            first.chmod(0o755)
+            result = run_bash(f'source "{fixture}"; VLLM_BIN=""; resolve_vllm_bin; printf "%s" "$VLLM_BIN"', root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(str(first), result.stdout)
+            second = root / 'python3.11/bin/vllm'
+            second.parent.mkdir(parents=True)
+            second.write_text('#!/bin/sh\nexit 0\n')
+            second.chmod(0o755)
+            result = run_bash(f'source "{fixture}"; VLLM_BIN=""; resolve_vllm_bin', root)
+            self.assertNotEqual(result.returncode, 0)
+            result = run_bash(f'source "{fixture}"; VLLM_BIN="{first}"; resolve_vllm_bin', root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_start_failure_is_nonzero_and_blocks_dependents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('save_api_port() { :; }; preflight_start() { :; }; assert_manual_control() { :; }; init_dirs() { :; }; source_ascend_env() { :; }; check_instance_conflict() { :; }; start_redis() { echo redis; }; start_vllm() { echo vllm; return 1; }; start_api() { echo api; }; cmd_start all', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.splitlines(), ['redis', 'vllm'])
+
+    def test_single_start_failure_returns_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('save_api_port() { :; }; preflight_start() { :; }; assert_manual_control() { :; }; init_dirs() { :; }; source_ascend_env() { :; }; check_instance_conflict() { :; }; start_api() { return 1; }; cmd_start api', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+
+    def test_start_preflight_rejects_foreign_api_before_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('API_PORT_AUTO=false; port_in_use() { [ "$1" = "$API_PORT" ]; }; find_owned_listener() { return 1; }; init_dirs() { echo mutation; }; cmd_start api', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('mutation', result.stdout)
+
+    def test_api_port_skips_busy_and_reserved_ports_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash(
+                'API_PORT=8000; API_PORT_REQUESTED=8000; FRONTEND_PORT=8003; '
+                'port_in_use() { [ "$1" = 8000 ] || [ "$1" = 8001 ]; }; '
+                'find_owned_listener() { return 1; }; '
+                'select_api_port || exit; mkdir -p "$RUNTIME_CONFIG_DIR"; '
+                'save_api_port || exit; API_PORT=8000; load_api_port || exit; '
+                'echo chosen=$API_PORT; '
+                'API_PORT_CONFIGURED=true; API_PORT=9000; load_api_port; echo explicit=$API_PORT', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('chosen=8004', result.stdout)
+        self.assertIn('explicit=9000', result.stdout)
+
+    def test_api_port_adopts_existing_instance_on_another_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_proc(root, 987, "S", ["python", "api_server.py"])
+            proc_env = root / 'proc' / '987' / 'environ'
+            proc_env.write_bytes(proc_env.read_bytes().replace(b'API_PORT=8000', b'API_PORT=8001'))
+            (root / 'api.pid').write_text('987')
+            result = run_bash(
+                f'API_LOG_DIR="{root}"; select_api_port; echo chosen=$API_PORT', root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('chosen=8001', result.stdout)
+
+    def test_api_port_reuses_owned_listener(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash(
+                'find_owned_listener() { return 0; }; '
+                'port_in_use() { echo unexpected; return 0; }; '
+                'select_api_port; echo chosen=$API_PORT', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('chosen=8000', result.stdout)
+        self.assertNotIn('unexpected', result.stdout)
+
+    def test_api_port_refuses_to_strand_live_dependents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash(
+                'port_in_use() { [ "$1" = 8000 ]; }; '
+                'find_owned_listener() { [ "$2" = mcp_process_matches ]; }; '
+                'select_api_port', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('依赖组件仍在运行', result.stdout)
+
+    def test_api_port_exhaustion_and_invalid_record_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash(
+                'API_PORT=65535; port_in_use() { return 0; }; '
+                'find_owned_listener() { return 1; }; select_api_port', Path(tmp))
+            self.assertEqual(result.returncode, 1)
+            runtime = Path(tmp) / 'runtime_config'
+            runtime.mkdir()
+            (runtime / 'api-port').write_text('8000 invalid\n')
+            result = run_bash('load_api_port', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+
+    def test_api_port_skips_worker_and_vllm_ports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash(
+                'API_PORT=8100; VLLM_BASE_PORT=8105; '
+                'port_in_use() { [ "$1" = 8100 ]; }; '
+                'find_owned_listener() { return 1; }; select_api_port; echo chosen=$API_PORT', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('chosen=8109', result.stdout)
+
+    def test_pause_marks_all_workers_before_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('MINERU_ACTIVE_INSTANCE_INDICES=1,3; mark_worker_drain() { echo mark_$1; }; wait_worker_drain() { echo wait_$1; }; pause_workers', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertLess(lines.index('mark_3'), lines.index('wait_1'))
+        self.assertLess(lines.index('mark_3'), lines.index('wait_3'))
+
+    def test_resume_clears_pause_without_restarting_live_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'worker_1.drain').touch()
+            (root/'worker_1.disabled').touch()
+            result = run_bash(f'WORKER_RUNTIME_DIR="{root}"; check_worker_dependencies() {{ :; }}; worker_is_running() {{ return 0; }}; start_worker_instance() {{ echo unexpected_start; return 1; }}; resume_workers 1', root)
+            self.assertFalse((root/'worker_1.drain').exists())
+            self.assertFalse((root/'worker_1.disabled').exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('unexpected_start', result.stdout)
+
+    def test_safe_stop_times_out_without_stopping_and_force_is_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('pause_workers() { return 2; }; stop_workers() { echo stopped; }; safe_stop_workers 1', Path(tmp))
+            forced = run_bash('pause_workers() { return 2; }; stop_workers() { echo stopped; }; safe_stop_workers 1 --force', Path(tmp))
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn('stopped', result.stdout)
+        self.assertEqual(forced.returncode, 0)
+        self.assertIn('stopped', forced.stdout)
+
+    def test_compute_stop_drains_before_worker_and_vllm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('assert_manual_control() { :; }; pause_workers() { echo drain; }; stop_workers() { echo worker_$1; }; stop_vllm_instance() { echo vllm_$1; }; cmd_stop compute 2', Path(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['drain', 'worker_2', 'vllm_2'])
+
+    def test_stop_failure_preserves_instance_lock_and_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('assert_manual_control() { :; }; stop_watchdog() { :; }; stop_scheduler() { :; }; stop_parent_merge_reconciler() { :; }; safe_stop_workers() { return 2; }; stop_api() { echo api; }; stop_vllm() { echo vllm; }; stop_redis() { echo redis; }; release_instance_lock() { echo unlock; }; cmd_stop all', Path(tmp))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, '')
+
+    def test_restart_aborts_when_stop_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('cmd_stop() { return 2; }; cmd_start() { echo start; }; cmd_restart all', Path(tmp))
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn('start', result.stdout)
+
+    def test_supervised_compute_refuses_manual_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('compute_supervisor_is_running() { return 0; }; safe_stop_workers() { echo stopped; }; cmd_stop compute 1', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('stopped', result.stdout)
+
+    def test_ring3_refuses_partial_model_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('VLLM_ENDPOINT_STRATEGY=ring3; safe_stop_workers() { echo stopped; }; cmd_stop compute 1', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('stopped', result.stdout)
+
+    def test_failed_kill_preserves_pid_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_proc(root, 900, 'S', ['python', 'api_server.py'])
+            pid_file = root/'api.pid'
+            pid_file.write_text('900')
+            result = run_bash(f'kill() {{ return 1; }}; terminate_pid_file "{pid_file}" "python.*api_server.py"', root)
+            self.assertTrue(pid_file.exists())
+        self.assertEqual(result.returncode, 1)
+
+    def test_other_account_process_is_not_signalled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_proc(root, 901, 'S', ['python', 'api_server.py'])
+            pid_file = root/'api.pid'
+            pid_file.write_text('901')
+            result = run_bash(f'pid_owned_by_user() {{ return 1; }}; kill() {{ echo signalled; }}; terminate_pid_file "{pid_file}" "python.*api_server.py"', root)
+            self.assertTrue(pid_file.exists())
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('signalled', result.stdout)
+
+    def test_redis_refuses_unowned_listener(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('find_owned_listener() { return 1; }; port_in_use() { return 0; }; terminate_pid_file() { echo signalled; }; stop_redis', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('signalled', result.stdout)
+
+    def test_queue_recovery_failure_keeps_gate_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'.queue-recovery-required').touch()
+            (root/'db').touch()
+            result = run_bash(f'INSTANCE_DATA_DIR="{root}"; DATABASE_PATH="{root}/db"; LOG_DIR="{root}"; PYTHON_BIN=/bin/false; worker_is_running() {{ return 1; }}; restore_queue_if_needed', root)
+            self.assertTrue((root/'.queue-recovery-required').exists())
+        self.assertEqual(result.returncode, 1)
+
+    def test_queue_recovery_success_removes_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'.queue-recovery-required').touch()
+            (root/'db').touch()
+            result = run_bash(f'INSTANCE_DATA_DIR="{root}"; DATABASE_PATH="{root}/db"; LOG_DIR="{root}"; PYTHON_BIN=/bin/true; worker_is_running() {{ return 1; }}; restore_queue_if_needed', root)
+            self.assertFalse((root/'.queue-recovery-required').exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_service_test_propagates_strict_status_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('cmd_status() { return 1; }; cmd_test', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+
+    def test_non_compute_target_rejects_instance_before_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_bash('preflight_start() { echo mutation; }; cmd_start all 2', Path(tmp))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('mutation', result.stdout)
+
+    def test_redis_identity_uses_its_pidfile_config_when_environ_is_erased(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_proc(root, 902, 'S', ['redis-server', '127.0.0.1:6379'])
+            (root/'proc/902/environ').write_bytes(b'')
+            result = run_bash('LOG_DIR=/test-instance/logs; timeout() { if [[ "$*" == *"INFO server" ]]; then printf "process_id:902\r\n"; else printf "pidfile\n/test-instance/logs/redis.pid\n"; fi; }; redis_process_matches 902', root)
+            foreign = run_bash('LOG_DIR=/test-instance/logs; timeout() { if [[ "$*" == *"INFO server" ]]; then printf "process_id:902\r\n"; else printf "pidfile\n/other-instance/logs/redis.pid\n"; fi; }; redis_process_matches 902', root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(foreign.returncode, 1)
+
+    def test_api_background_process_has_its_own_session_after_launcher_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = root/'backend'
+            backend.mkdir()
+            (backend/'api_server.py').write_text('import time\ntime.sleep(60)\n')
+            logs = root/'logs'
+            logs.mkdir()
+            result = run_bash(
+                f'BACKEND_DIR="{backend}"; API_LOG_DIR="{logs}"; PYTHON_BIN="{sys.executable}"; '
+                'api_process_matches() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }; '
+                'curl() { return 0; }; start_api', root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pid = int((logs/'api.pid').read_text())
+            try:
+                for _ in range(40):
+                    if os.getsid(pid) == pid:
+                        break
+                    time.sleep(.05)
+                self.assertEqual(os.getsid(pid), pid)
+                self.assertEqual(os.getpgid(pid), pid)
+                time.sleep(.1)
+                self.assertNotIn("State:\tZ", Path(f"/proc/{pid}/status").read_text())
+            finally:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                for _ in range(100):
+                    status = Path(f"/proc/{pid}/status")
+                    try:
+                        if "State:\tZ" in status.read_text():
+                            break
+                    except FileNotFoundError:
+                        break
+                    time.sleep(.02)
 
 if __name__ == "__main__":
     unittest.main()
