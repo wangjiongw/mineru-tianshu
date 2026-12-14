@@ -154,7 +154,7 @@ def _validate_chunk_sequence(parent_task: dict, children: list[dict]) -> list[st
             reasons.append(f"invalid content list for child {child_id}: {exc}")
         try:
             model_pages = _load_model_pages(child)
-            if len(model_pages) != count:
+            if _find_child_model(child) is not None and len(model_pages) != count:
                 reasons.append(
                     f"mineru model page count mismatch for child {child_id}: pages={len(model_pages)} expected={count}"
                 )
@@ -333,7 +333,10 @@ def validate_parent_merge_inputs(parent_task: dict) -> tuple[list[dict], list[st
 
     require_content = require_mineru_core or any(path for _child_id, path in content_presence)
     require_content_v2 = any(path for _child_id, path in content_v2_presence)
-    require_model = require_mineru_core or any(path for _child_id, path in model_presence)
+    # Compact normalization omits model artifacts; partial retention still indicates missing data.
+    require_model = (require_mineru_core and bool(_task_options(parent_task).get("preserve_all_artifacts", False))) or any(
+        path for _child_id, path in model_presence
+    )
     if require_content_v2:
         reasons.extend(
             f"child {child_id} has no MinerU content-list v2 artifact"

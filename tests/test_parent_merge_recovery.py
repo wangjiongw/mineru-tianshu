@@ -1539,3 +1539,28 @@ def test_completion_payload_is_compact_by_default(monkeypatch):
     assert payload["schema_version"] == 2
     assert payload["storage"] == "filesystem"
     assert "markdown" not in payload and "json_content" not in payload
+
+
+def test_compact_merge_without_model_artifacts(tmp_path):
+    db, parent_id, _ = _make_parent_with_children(tmp_path)
+    for child in db.get_child_tasks(parent_id):
+        (Path(child["result_path"]) / "mineru_model.json").unlink()
+    assert db.claim_parent_merge(parent_id, "compact-recovery")
+    out = merge_parent_task_results(task_db=db, parent_task_id=parent_id,
+                                   output_dir=str(tmp_path / "out"), merge_owner="compact-recovery")
+    assert db.get_task(parent_id)["status"] == "completed"
+    assert not (out / "mineru_model.json").exists()
+    assert [item["page_idx"] for item in json.loads((out / "result.json").read_text())] == [0, 1]
+    assert json.loads((out / "merge_manifest.json").read_text())["totals"]["pages"] == 2
+
+
+def test_full_merge_still_requires_model_and_partial_model_is_rejected(tmp_path):
+    from parent_merge import validate_parent_merge_inputs
+    db, parent_id, _ = _make_parent_with_children(tmp_path)
+    children = db.get_child_tasks(parent_id)
+    (Path(children[0]["result_path"]) / "mineru_model.json").unlink()
+    parent = db.get_task_with_children(parent_id)
+    assert any("no mineru-model" in error for error in validate_parent_merge_inputs(parent)[1])
+    (Path(children[1]["result_path"]) / "mineru_model.json").unlink()
+    parent["options"] = {**json.loads(parent["options"] or "{}"), "preserve_all_artifacts": True}
+    assert any("no mineru-model" in error for error in validate_parent_merge_inputs(parent)[1])
