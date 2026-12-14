@@ -176,3 +176,17 @@ Word 输出保留原相对父目录，以完整文件名作为结果目录，例
 - **静态前端托管**：生产模式 `FRONTEND_MODE=static`（默认）由 API Server 直接托管 `frontend/dist`（同端口访问 `http://localhost:${API_PORT}/`，无需常驻 Vite 开发进程）；需要本地开发热重载时可执行 `bash scripts/tianshu.sh start frontend --dev`。
 - **日志追加与自动轮转**：服务重启不再截断覆盖旧日志，超过 `LOG_ROTATE_MAX_BYTES`（默认 100MB）时自动按时间戳轮转归档。
 - **按需引擎加载**：`TIANSHU_ENABLED_ENGINES` 默认 `mineru`，跳过音频/视频/PaddleOCR 等非核心引擎启动开销；设为 `all` 或逗号分隔列表可按需启用。
+
+## P2 模块化 Python 运维控制面与存储抽象
+
+- **模块化控制面 (`backend/ops/`)**：将配置解析、`/proc` 进程身份与端口避让、日志轮转以及统一监督器抽离为独立可测 Python 模块，支持直接运行：
+  ```bash
+  PYTHONPATH=backend /data/miniconda3/envs/mineru/bin/python -m ops.cli config show --json
+  PYTHONPATH=backend /data/miniconda3/envs/mineru/bin/python -m ops.cli config validate --json
+  PYTHONPATH=backend /data/miniconda3/envs/mineru/bin/python -m ops.cli config template
+  PYTHONPATH=backend /data/miniconda3/envs/mineru/bin/python -m ops.cli ports --json
+  PYTHONPATH=backend /data/miniconda3/envs/mineru/bin/python -m ops.cli supervise --dry-run --json
+  ```
+- **分层配置与可移植模板**：支持按「显式环境变量 > `runtime_config/tianshu.env` > 可选 `config/tianshu.toml` > 内置默认」优先级加载配置；外置 `DATA_ROOT`、`VLLM_MODEL_PATH`、`MINERU_STORAGE_TOOLS`、`STORAGE_REMOTE_PREFIX`、`STORAGE_RCLONE_BWLIMIT`、`REDIS_APPENDONLY`（默认 `no`，可按需切为 `yes`）、`ALLOWED_LOCAL_INPUT_ROOTS`、`TIANSHU_ENABLED_ENGINES` 等参数。`config/tianshu.env.example` 提供标准部署模板，`bash scripts/tianshu.sh config show|validate|template` 默认委托给 `ops.cli` 并在 Python 控制面不可用时平滑回退到 Shell 实现。
+- **统一监督引擎 (`backend/ops/supervisor.py`)**：`UnifiedSupervisor` 整合 watchdog 与 supervise 语义，使用单一独占锁（`supervisor.lock`）防止双重监督冲突，具备指数退避、连续探活阈值与 `.drain`/`.disabled` 标记尊重机制（自动恢复绝不覆盖人工暂停）。
+- **仓储抽象与 PostgreSQL 就绪 (`backend/repositories/`)**：定义 `TaskRepositoryProtocol`、`QueueCoordinatorProtocol`、`MergeRepositoryProtocol`，通过 `SQLiteTaskRepository` 零侵入包装现有 `TaskDB`；`postgres_schema.py` 提供对齐 `tasks` + `batches` 及外部 `catalog_tools` 只读契约（`task_id, file_path, status, result_path`）的 PostgreSQL DDL 与 `create_repository(backend_url)` 工厂（默认 SQLite）。

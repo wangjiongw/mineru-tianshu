@@ -148,6 +148,9 @@ MINERU_STORAGE_TOOLS="${MINERU_STORAGE_TOOLS:-/share/wangjiong/databases/mineru_
 MINERU_STORAGE_PYTHON="${MINERU_STORAGE_PYTHON:-/data/miniconda3/bin/python}"
 MINERU_STORAGE_DIR="${MINERU_STORAGE_DIR:-${INSTANCE_DATA_DIR}/storage}"
 MINERU_STORAGE_CONFIG="${MINERU_STORAGE_CONFIG:-${RUNTIME_CONFIG_DIR}/storage.json}"
+STORAGE_REMOTE_PREFIX="${STORAGE_REMOTE_PREFIX:-}"
+STORAGE_RCLONE_BWLIMIT="${STORAGE_RCLONE_BWLIMIT:-}"
+ALLOWED_LOCAL_INPUT_ROOTS="${ALLOWED_LOCAL_INPUT_ROOTS:-}"
 if [ -n "${MINERU_PDF_LEDGER:-}" ]; then export MINERU_STORAGE_DIR MINERU_PDF_LEDGER; else unset MINERU_STORAGE_DIR; fi
 
 # Triton kernel JIT 编译缓存根目录(按实例隔离)。
@@ -3254,7 +3257,64 @@ cmd_supervise() {
 }
 
 cmd_config() {
-    local subcmd="${1:-show}" flag="${2:-}" env_file="${RUNTIME_CONFIG_DIR}/tianshu.env"
+    local subcmd="${1:-show}" flag="${2:-}" extra_flag="${3:-}" env_file="${RUNTIME_CONFIG_DIR}/tianshu.env"
+    local cli_args=()
+    case "$subcmd" in
+        show|validate|template)
+            [ -z "$flag" ] || cli_args+=("$flag")
+            [ -z "$extra_flag" ] || cli_args+=("$extra_flag")
+            if [ -x "$PYTHON_BIN" ] && [ -f "${BACKEND_DIR}/ops/cli.py" ]; then
+                PYTHONPATH="${BACKEND_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
+                TIANSHU_INSTANCE_ID="$INSTANCE_ID" \
+                PROJECT_ROOT="$PROJECT_ROOT" \
+                DATA_ROOT="$DATA_ROOT" \
+                INSTANCE_DATA_DIR="$INSTANCE_DATA_DIR" \
+                RUNTIME_CONFIG_DIR="$RUNTIME_CONFIG_DIR" \
+                DATABASE_PATH="$DATABASE_PATH" \
+                OUTPUT_PATH="$OUTPUT_PATH" \
+                UPLOAD_PATH="$UPLOAD_PATH" \
+                LOG_DIR="$LOG_DIR" \
+                WORKER_RUNTIME_DIR="$WORKER_RUNTIME_DIR" \
+                PYTHON_BIN="$PYTHON_BIN" \
+                VLLM_BIN="${VLLM_BIN:-}" \
+                VLLM_MODEL_PATH="$VLLM_MODEL_PATH" \
+                MINERU_VLLM_API_LIST="${MINERU_VLLM_API_LIST:-}" \
+                VLLM_ENDPOINT_STRATEGY="$VLLM_ENDPOINT_STRATEGY" \
+                MINERU_ACTIVE_INSTANCE_INDICES="$MINERU_ACTIVE_INSTANCE_INDICES" \
+                VLLM_NUM_INSTANCES="$VLLM_NUM_INSTANCES" \
+                WORKER_NUM_INSTANCES="$WORKER_NUM_INSTANCES" \
+                VLLM_BASE_PORT="$VLLM_BASE_PORT" \
+                WORKER_BASE_PORT="$WORKER_BASE_PORT" \
+                API_PORT="$API_PORT" \
+                API_PORT_AUTO="$API_PORT_AUTO" \
+                MCP_PORT="$MCP_PORT" \
+                FRONTEND_MODE="$FRONTEND_MODE" \
+                FRONTEND_PORT="$FRONTEND_PORT" \
+                FRONTEND_DIST_DIR="$FRONTEND_DIST_DIR" \
+                REDIS_QUEUE_ENABLED="$REDIS_QUEUE_ENABLED" \
+                REDIS_HOST="$REDIS_HOST" \
+                REDIS_PORT="$REDIS_PORT" \
+                REDIS_DB="$REDIS_DB" \
+                REDIS_BIND="$REDIS_BIND" \
+                REDIS_APPENDONLY="$REDIS_APPENDONLY" \
+                REDIS_PASSWORD="$REDIS_PASSWORD" \
+                SQLITE_QUEUE_FALLBACK="$SQLITE_QUEUE_FALLBACK" \
+                TIANSHU_ENABLED_ENGINES="$TIANSHU_ENABLED_ENGINES" \
+                ALLOWED_LOCAL_INPUT_ROOTS="${ALLOWED_LOCAL_INPUT_ROOTS:-}" \
+                LOG_ROTATE_MAX_BYTES="$LOG_ROTATE_MAX_BYTES" \
+                MINERU_PDF_LEDGER="${MINERU_PDF_LEDGER:-}" \
+                MINERU_STORAGE_TOOLS="$MINERU_STORAGE_TOOLS" \
+                MINERU_STORAGE_PYTHON="$MINERU_STORAGE_PYTHON" \
+                MINERU_STORAGE_DIR="${MINERU_STORAGE_DIR:-${INSTANCE_DATA_DIR}/storage}" \
+                MINERU_STORAGE_CONFIG="$MINERU_STORAGE_CONFIG" \
+                STORAGE_REMOTE_PREFIX="${STORAGE_REMOTE_PREFIX:-}" \
+                STORAGE_RCLONE_BWLIMIT="${STORAGE_RCLONE_BWLIMIT:-}" \
+                "$PYTHON_BIN" -m ops.cli config "$subcmd" "${cli_args[@]}"
+                return $?
+            fi
+            ;;
+    esac
+
     case "$subcmd" in
         show)
             if [ "$flag" = "--json" ]; then
@@ -3339,8 +3399,16 @@ PY
             log_error "配置校验失败: ${errors} 项错误"
             return 1
             ;;
+        template)
+            if [ -f "${PROJECT_ROOT}/config/tianshu.env.example" ]; then
+                cat "${PROJECT_ROOT}/config/tianshu.env.example"
+                return 0
+            fi
+            log_error "未找到配置模板: ${PROJECT_ROOT}/config/tianshu.env.example"
+            return 1
+            ;;
         *)
-            log_error "未知 config 子命令: $subcmd (可选: show [--json] | validate)"
+            log_error "未知 config 子命令: $subcmd (可选: show [--json] | validate [--json] | template)"
             return 1
             ;;
     esac
@@ -3471,7 +3539,7 @@ MinerU Tianshu - 统一启动脚本
   restart        重启所有服务
   restart core [--force] 安全重启 API、0-3 Workers 和控制器（不动 Redis/vLLM/MCP/Frontend）
   status [--strict] [--json] 查看状态；--json 输出结构化 JSON，--strict 在核心服务异常时返回非零
-  config show|validate 查看生效配置（支持 --json）或校验环境依赖
+  config show|validate|template 查看生效配置、校验环境依赖（支持 --json）或输出可移植环境模板
   logs [服务]    实时查看日志 (默认: all)
   drain worker N 将指定 Worker 置为 drain 模式
   supervise      前台监督 control、指定 compute 或完整 node，适配容器 PID1
@@ -3549,7 +3617,7 @@ case "${1:-help}" in
     restart)  cmd_restart "$2" "$3" "$4" ;;
     drain)    cmd_drain "$2" "$3" ;;
     configure) cmd_configure "$2" "$3" "$4" "$5" "$6" "$7" ;;
-    config)   cmd_config "$2" "$3" ;;
+    config)   cmd_config "$2" "$3" "$4" ;;
     supervise) cmd_supervise "$2" "$3" ;;
     status)   cmd_status "$2" "$3" ;;
     logs)     cmd_logs "$2" ;;
