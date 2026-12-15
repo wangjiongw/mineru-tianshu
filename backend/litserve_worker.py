@@ -135,8 +135,8 @@ configure_onnxruntime_thread_defaults()
 # 2. Dependency Checks & Global Configurations
 # ==============================================================================
 def parse_enabled_engines(raw: Optional[str] = None) -> set[str]:
-    """解析 TIANSHU_ENABLED_ENGINES；默认仅启用 mineru，设为 all 可启用全部可选引擎。"""
-    value = (os.getenv("TIANSHU_ENABLED_ENGINES", "mineru") if raw is None else raw).strip().lower()
+    """解析 TIANSHU_ENABLED_ENGINES；默认启用 mineru,markitdown，设为 all 可启用全部可选引擎。"""
+    value = (os.getenv("TIANSHU_ENABLED_ENGINES", "mineru,markitdown") if raw is None else raw).strip().lower()
     if not value or value == "all" or value == "*":
         return {"mineru", "paddleocr", "audio", "video", "watermark", "format", "markitdown"}
     return {item.strip() for item in value.split(",") if item.strip()}
@@ -890,16 +890,30 @@ class MinerUWorkerAPI(ls.LitAPI):
                 self.vllm_controller.ensure_service(target_container=mineru_container, conflict_container=paddle_container)
 
             file_ext = Path(file_path).suffix.lower()
+            try:
+                from document_router import resolve_document_route
+            except ImportError:
+                from backend.document_router import resolve_document_route
 
-            # 2. 预处理
-            if file_ext in [".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt"] and options.get("convert_office_to_pdf", False):
-                try:
-                    pdf_path = self._convert_office_to_pdf(file_path)
-                    file_path = pdf_path
-                    file_ext = ".pdf"
-                    logger.info(f"✅ Office converted to PDF: {pdf_path}")
-                except Exception as e:
-                    logger.warning(f"⚠️ Office conversion failed, falling back: {e}")
+            route = resolve_document_route(
+                file_path,
+                backend,
+                options,
+                vllm_available=bool(self.mineru_vllm_api),
+            )
+            logger.info(
+                f"🧭 Route [{task_id}]: engine={route.engine} convert_to_pdf={route.convert_to_pdf} "
+                f"ext={route.source_format or 'none'} ({route.reason})"
+            )
+
+            # 2. 预处理：办公/WPS/显式 Excel 转 PDF（隔离 LibreOffice Profile）
+            if route.convert_to_pdf:
+                pdf_path = self._convert_office_to_pdf(file_path)
+                file_path = pdf_path
+                file_ext = ".pdf"
+                options["original_format"] = route.source_format.lstrip(".")
+                options["converted_from_office"] = True
+                logger.info(f"✅ Office converted to PDF: {pdf_path}")
 
             # 3. PDF 拆分
             if file_ext == ".pdf" and not parent_task_id:
@@ -917,47 +931,36 @@ class MinerUWorkerAPI(ls.LitAPI):
             # 5. 引擎路由
             result = None
 
-            if backend == "sensevoice":
+            if backend == "auto" and FORMAT_ENGINES_AVAILABLE and FormatEngineRegistry.is_supported(file_path):
+                result = self._process_with_format_engine(file_path, options)
+
+            elif route.engine == "sensevoice":
                 if not SENSEVOICE_AVAILABLE: raise ValueError("SenseVoice not available")
                 result = self._process_audio(file_path, options)
 
-            elif backend == "video":
+            elif route.engine == "video":
                 if not VIDEO_ENGINE_AVAILABLE: raise ValueError("Video engine not available")
                 result = self._process_video(file_path, options)
 
-            elif backend == "paddleocr-vl":
+            elif route.engine == "paddleocr-vl":
                 if not PADDLEOCR_VL_AVAILABLE: raise ValueError("PaddleOCR-VL not available")
                 result = self._process_with_paddleocr_vl(file_path, options)
 
-            elif backend == "paddleocr-vl-vllm":
+            elif route.engine == "paddleocr-vl-vllm":
                 if not PADDLEOCR_VL_VLLM_AVAILABLE: raise ValueError("PaddleOCR-VL-VLLM not available")
                 result = self._process_with_paddleocr_vl_vllm(file_path, options)
 
-            elif "pipeline" in backend or "vlm-" in backend or "hybrid-" in backend:
-                if not MINERU_PIPELINE_AVAILABLE: raise ValueError("MinerU Pipeline not available")
-                options["parse_mode"] = backend
-                result = self._process_with_mineru(file_path, options)
+            elif route.engine == "markitdown":
+                if not MARKITDOWN_AVAILABLE and not self.markitdown:
+                    raise ValueError(f"MarkItDown engine is disabled or unavailable for {file_ext}")
+                result = self._process_with_markitdown(file_path, options)
 
-            elif backend == "auto":
-                if FORMAT_ENGINES_AVAILABLE and FormatEngineRegistry.is_supported(file_path):
-                    result = self._process_with_format_engine(file_path, options)
-                elif file_ext in [".wav", ".mp3", ".flac", ".m4a", ".ogg"] and SENSEVOICE_AVAILABLE:
-                    result = self._process_audio(file_path, options)
-                elif file_ext in [".mp4", ".avi", ".mkv", ".mov"] and VIDEO_ENGINE_AVAILABLE:
-                    result = self._process_video(file_path, options)
-                elif file_ext in [".pdf", ".png", ".jpg", ".jpeg"] and MINERU_PIPELINE_AVAILABLE:
-                    if self.mineru_vllm_api:
-                        options["parse_mode"] = "hybrid-auto-engine"
-                        options.setdefault("effort", "high")
-                        logger.info(f"🔄 [Auto] vLLM available → hybrid-auto-engine (effort=high) for {file_ext}")
-                    else:
-                        options["parse_mode"] = "pipeline"
-                        logger.info(f"🔄 [Auto] vLLM unavailable → pipeline fallback for {file_ext}")
-                    result = self._process_with_mineru(file_path, options)
-                elif self.markitdown:
-                    result = self._process_with_markitdown(file_path)
-                else:
-                    raise ValueError(f"Unsupported file type for Auto mode: {file_ext}")
+            elif route.engine == "mineru":
+                if not MINERU_PIPELINE_AVAILABLE: raise ValueError("MinerU Pipeline not available")
+                options["parse_mode"] = route.mineru_backend or "hybrid-auto-engine"
+                if backend == "auto" and options["parse_mode"] == "hybrid-auto-engine":
+                    options.setdefault("effort", "high")
+                result = self._process_with_mineru(file_path, options)
 
             else:
                 if FORMAT_ENGINES_AVAILABLE:
@@ -1289,33 +1292,42 @@ class MinerUWorkerAPI(ls.LitAPI):
         normalize_output(output_dir)
         return {"result_path": str(output_dir), "content": result["markdown"]}
 
-    def _process_with_markitdown(self, file_path: str) -> dict:
-        if not self.markitdown:
-            raise RuntimeError("MarkItDown not available")
+    def _process_with_markitdown(self, file_path: str, options: Optional[dict] = None) -> dict:
+        try:
+            from markitdown_processor import convert_document_to_markdown
+        except ImportError:
+            from backend.markitdown_processor import convert_document_to_markdown
 
         output_dir = Path(self.output_dir) / Path(file_path).stem
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        result = self.markitdown.convert(file_path)
-        markdown_content = result.text_content
+        markdown_content, blocks = convert_document_to_markdown(
+            file_path,
+            output_dir=output_dir,
+            markitdown_client=self.markitdown,
+        )
 
-        if Path(file_path).suffix.lower() == ".docx":
-            try:
-                from utils.docx_image_extractor import extract_images_from_docx, append_images_to_markdown
-                images_dir = output_dir / "images"
-                images = extract_images_from_docx(file_path, str(images_dir))
-                if images:
-                    markdown_content = append_images_to_markdown(markdown_content, images)
-            except Exception as e:
-                logger.warning(f"DOCX image extraction failed: {e}")
+        # 统一写入平台规范产物：full.md / result.md / result.json / content_list.json
+        (output_dir / "full.md").write_text(markdown_content, encoding="utf-8")
+        (output_dir / "result.md").write_text(markdown_content, encoding="utf-8")
+        serialized_blocks = json.dumps(blocks, ensure_ascii=False, indent=2)
+        (output_dir / "result.json").write_text(serialized_blocks, encoding="utf-8")
+        (output_dir / "content_list.json").write_text(serialized_blocks, encoding="utf-8")
 
-        (output_dir / f"{Path(file_path).stem}_markitdown.md").write_text(markdown_content, encoding="utf-8")
-        normalize_output(output_dir)
-        
-        # MarkItDown 也可以尝试生成 PDF 预览 (如果源文件是 PDF)
+        normalize_output(
+            output_dir,
+            preserve_intermediate_files=bool((options or {}).get("preserve_all_artifacts", False)),
+        )
+
+        # 非 PDF 源文件不生成伪 PDF 预览（返回 None，前端自动切单栏 Markdown 视图）
         pdf_path = self._ensure_pdf_in_output(file_path, output_dir)
-        
-        return {"result_path": str(output_dir), "content": markdown_content, "pdf_path": pdf_path}
+
+        return {
+            "result_path": str(output_dir),
+            "content": markdown_content,
+            "json_content": blocks,
+            "pdf_path": pdf_path,
+        }
 
     def _process_with_format_engine(self, file_path: str, options: dict, engine_name: Optional[str] = None) -> dict:
         lang = options.get("language", "en")
@@ -1347,44 +1359,77 @@ class MinerUWorkerAPI(ls.LitAPI):
     # Utilities
     # -------------------------------------------------------------------------
     def _convert_office_to_pdf(self, file_path: str) -> str:
+        try:
+            from local_ingest import resolve_libreoffice_binary
+        except ImportError:
+            from backend.local_ingest import resolve_libreoffice_binary
+
         input_file = Path(file_path)
-        final_pdf = input_file.parent / f"{input_file.stem}.pdf"
-        if final_pdf.exists(): final_pdf.unlink()
+        if not input_file.is_file():
+            raise RuntimeError(f"Office source file not found: {input_file}")
+
+        executable = resolve_libreoffice_binary()
+        timeout_seconds = max(30, int(os.getenv("LIBREOFFICE_TIMEOUT_SECONDS", "300")))
+        converted_dir = Path(self.output_dir) / "_converted_office"
+        converted_dir.mkdir(parents=True, exist_ok=True)
+        final_pdf = converted_dir / f"{input_file.stem}_{uuid.uuid4().hex[:8]}.pdf"
 
         try:
             with tempfile.TemporaryDirectory(prefix="libreoffice_") as temp_dir:
                 temp_path = Path(temp_dir)
                 temp_input = temp_path / input_file.name
                 shutil.copy2(input_file, temp_input)
+                target_dir = temp_path / "pdf"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                profile_dir = temp_path / "profile"
+                profile_dir.mkdir(parents=True, exist_ok=True)
 
                 cmd = [
-                    "libreoffice", "--headless", "--convert-to", "pdf",
-                    "--outdir", str(temp_path), str(temp_input)
+                    str(executable),
+                    f"-env:UserInstallation={profile_dir.as_uri()}",
+                    "--headless",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(target_dir),
+                    str(temp_input),
                 ]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self._register_active_subprocess(proc)
                 try:
-                    deadline = time.monotonic() + 120
+                    deadline = time.monotonic() + timeout_seconds
                     while proc.poll() is None:
                         if self._cancel_event.is_set() or self._check_and_handle_cancel():
                             self._abort_active_subprocess()
                             raise TaskCancelledError("Cancelled by user")
                         if time.monotonic() >= deadline:
                             self._abort_active_subprocess()
-                            raise subprocess.TimeoutExpired(cmd, 120)
+                            raise subprocess.TimeoutExpired(cmd, timeout_seconds)
                         time.sleep(0.1)
+                    stdout_bytes, stderr_bytes = proc.communicate()
                     if proc.returncode != 0:
-                        _, stderr = proc.communicate()
-                        raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=stderr)
+                        stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                        stdout_text = (stdout_bytes or b"").decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(f"exit={proc.returncode} {stdout_text} {stderr_text}".strip())
                 finally:
                     self._clear_active_subprocess(proc)
-                
-                temp_pdf = temp_path / f"{input_file.stem}.pdf"
-                if not temp_pdf.exists(): raise RuntimeError("PDF output missing")
+
+                temp_pdf = target_dir / f"{input_file.stem}.pdf"
+                if not temp_pdf.is_file():
+                    pdf_candidates = sorted(target_dir.glob("*.pdf"))
+                    if len(pdf_candidates) == 1:
+                        temp_pdf = pdf_candidates[0]
+                if not temp_pdf.is_file():
+                    raise RuntimeError(f"PDF output missing for {input_file.name}")
+                with temp_pdf.open("rb") as stream:
+                    if stream.read(5) != b"%PDF-":
+                        raise RuntimeError(f"LibreOffice produced an invalid PDF for {input_file.name}")
                 shutil.move(str(temp_pdf), str(final_pdf))
                 return str(final_pdf)
+        except TaskCancelledError:
+            raise
         except Exception as e:
-            raise RuntimeError(f"Office conversion failed: {e}")
+            raise RuntimeError(f"Office conversion failed ({input_file.name}): {e}")
 
     def _preprocess_remove_watermark(self, file_path: str, options: dict) -> Path:
         if not self.watermark_handler: raise RuntimeError("Watermark handler missing")

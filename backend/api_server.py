@@ -359,7 +359,9 @@ def submit_task(
     remove_watermark: bool = Form(False, description="是否启用水印去除"),
     watermark_conf_threshold: float = Form(0.35, description="水印检测置信度阈值"),
     watermark_dilation: int = Form(10, description="水印掩码膨胀大小"),
-    convert_office_to_pdf: bool = Form(False, description="是否将 Office 文件转换为 PDF 后再处理"),
+    convert_office_to_pdf: Optional[bool] = Form(
+        None, description="是否将 Office/Excel 文件转换为 PDF 后再处理（默认按文件类型智能路由）"
+    ),
     effort: str = Form("high", description="Hybrid解析强度: medium/high"),
     useDocOrientationClassify: bool = Form(False, description="文档方向分类"),
     useDocUnwarping: bool = Form(False, description="文档去弯曲"),
@@ -406,6 +408,20 @@ def submit_task(
 
         file_hash = file_hash.hexdigest()
 
+        try:
+            from document_router import resolve_document_route
+        except ImportError:
+            from backend.document_router import resolve_document_route
+
+        initial_route = resolve_document_route(
+            file.filename or temp_file_path.name,
+            backend,
+            {"convert_office_to_pdf": convert_office_to_pdf} if convert_office_to_pdf is not None else None,
+        )
+        effective_convert_office = (
+            convert_office_to_pdf if convert_office_to_pdf is not None else initial_route.convert_to_pdf
+        )
+
         options = {
             "lang": lang,
             "method": method,
@@ -434,7 +450,8 @@ def submit_task(
             "remove_watermark": remove_watermark,
             "watermark_conf_threshold": watermark_conf_threshold,
             "watermark_dilation": watermark_dilation,
-            "convert_office_to_pdf": convert_office_to_pdf,
+            "convert_office_to_pdf": effective_convert_office,
+            "source_format": (Path(file.filename or "").suffix.lstrip(".").lower() or "unknown"),
             "useDocOrientationClassify": useDocOrientationClassify,
             "useDocUnwarping": useDocUnwarping,
             "useLayoutDetection": useLayoutDetection,
@@ -1163,20 +1180,20 @@ def list_engines():
                 "name": "hybrid-auto-engine",
                 "display_name": "Hybrid High-Precision (高精度混合) — 推荐",
                 "description": "结合 Pipeline 的稳定性与 VLM 的理解能力，提供最高精度的解析效果。需要 vLLM 服务。",
-                "supported_formats": [".pdf", ".png", ".jpg", ".jpeg"],
+                "supported_formats": [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"],
                 "recommended": True,
             },
             {
                 "name": "pipeline",
                 "display_name": "Standard Pipeline (通用管道)",
                 "description": "基于 PDF-Extract-Kit 的传统多模型管道，纯 CPU 推理，无需 vLLM。",
-                "supported_formats": [".pdf", ".png", ".jpg", ".jpeg"],
+                "supported_formats": [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"],
             },
             {
                 "name": "vlm-auto-engine",
                 "display_name": "MinerU 2.5 VLM (视觉大模型)",
                 "description": "基于 MinerU 2.5 (1.2B) 视觉模型，擅长处理复杂排版、图表和非标准文档。",
-                "supported_formats": [".pdf", ".png", ".jpg", ".jpeg"],
+                "supported_formats": [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"],
             },
         ],
         "ocr": [],
@@ -1185,21 +1202,60 @@ def list_engines():
         "format": [],
         "office": [
             {
-                "name": "MarkItDown (快速)",
-                "value": "auto",
-                "description": "Office 文档和文本文件转换引擎（快速但图片提取可能不完整）",
-                "supported_formats": [".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt", ".html", ".txt", ".csv"],
+                "name": "MarkItDown (结构化直出)",
+                "value": "markitdown",
+                "description": "Excel (.xlsx/.xls) / CSV / HTML / 纯文本默认结构化直出（无 OCR 损耗）；也可显式用于 Word/PPT 快速提取",
+                "supported_formats": [
+                    ".xlsx",
+                    ".xls",
+                    ".csv",
+                    ".html",
+                    ".htm",
+                    ".txt",
+                    ".md",
+                    ".markdown",
+                    ".json",
+                    ".xml",
+                    ".docx",
+                    ".pptx",
+                ],
             },
             {
-                "name": "LibreOffice + MinerU (完整)",
+                "name": "LibreOffice + MinerU (高精排版)",
                 "value": "auto",
-                "description": "将 Office 文件转为 PDF 后使用 MinerU 处理（慢但图片提取完整）",
-                "supported_formats": [".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt"],
+                "description": "Word / PPT / WPS / ODT / RTF 默认经隔离 LibreOffice 转 PDF 后使用 MinerU 高精解析（保留图文与公式）",
+                "supported_formats": [".doc", ".docx", ".ppt", ".pptx", ".wps", ".odt", ".rtf", ".xlsx", ".xls"],
             },
         ],
     }
 
     import importlib.util
+
+    try:
+        from document_router import get_supported_formats_matrix
+        from local_ingest import resolve_libreoffice_binary
+    except ImportError:
+        from backend.document_router import get_supported_formats_matrix
+        from backend.local_ingest import resolve_libreoffice_binary
+
+    markitdown_installed = importlib.util.find_spec("markitdown") is not None
+    enabled_raw = os.getenv("TIANSHU_ENABLED_ENGINES", "mineru,markitdown").strip().lower()
+    enabled_set = (
+        {"mineru", "paddleocr", "audio", "video", "watermark", "format", "markitdown"}
+        if enabled_raw in {"", "all", "*"}
+        else {item.strip() for item in enabled_raw.split(",") if item.strip()}
+    )
+    markitdown_enabled = markitdown_installed and ("markitdown" in enabled_set)
+    try:
+        resolve_libreoffice_binary()
+        libreoffice_available = True
+    except Exception:
+        libreoffice_available = False
+
+    format_matrix = get_supported_formats_matrix(
+        markitdown_enabled=markitdown_enabled,
+        libreoffice_available=libreoffice_available,
+    )
 
     if importlib.util.find_spec("paddleocr_vl") is not None:
         engines["ocr"].append(
@@ -1255,6 +1311,8 @@ def list_engines():
     return {
         "success": True,
         "engines": engines,
+        "format_matrix": format_matrix,
+        "enabled_engines": sorted(enabled_set),
         "timestamp": datetime.now().isoformat(),
     }
 

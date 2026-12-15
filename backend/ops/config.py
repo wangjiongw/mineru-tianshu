@@ -334,7 +334,7 @@ class TianshuConfig:
 
     # Ingest, Engines, Auth & Logs
     allowed_local_input_roots: str = ""
-    enabled_engines: str = "mineru"
+    enabled_engines: str = "mineru,markitdown"
     log_rotate_max_bytes: int = 104_857_600
     jwt_secret_key: str = ""
     jwt_expire_minutes: int = 43200
@@ -547,7 +547,7 @@ class TianshuConfig:
             rustfs_bucket=_get("RUSTFS_BUCKET", "ts-img"),
             rustfs_public_url=_get("RUSTFS_PUBLIC_URL", ""),
             allowed_local_input_roots=_get("ALLOWED_LOCAL_INPUT_ROOTS", ""),
-            enabled_engines=_get("TIANSHU_ENABLED_ENGINES", "mineru"),
+            enabled_engines=_get("TIANSHU_ENABLED_ENGINES", "mineru,markitdown"),
             log_rotate_max_bytes=_parse_int(merged.get("LOG_ROTATE_MAX_BYTES"), 104_857_600),
             jwt_secret_key=_get("JWT_SECRET_KEY", ""),
             jwt_expire_minutes=_parse_int(merged.get("JWT_EXPIRE_MINUTES"), 43200),

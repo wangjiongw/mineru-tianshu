@@ -141,6 +141,16 @@ bash scripts/batch_parse_pdfs_dirs.sh --help
 
 原件归档验收：41 项测试通过；现有 476 份成功 PDF 已逐份复制、SHA-256 校验并从 input 移除，结果目录保留原文件名。input 剩余 19 份 PDF 与失败任务集合完全一致，summary 和 batch_tasks 保留全部 495 条历史记录。
 
+### 多格式文档智能分流与批量处理
+
+平台支持统一的多格式本地文档处理（Web 上传、REST API、本地零拷贝 `submit-local` 及 CLI 批处理共享 `backend/document_router.py`）：
+
+- **原生视觉文档**（`.pdf`/`.png`/`.jpg`/`.jpeg`/`.webp`/`.bmp`/`.tiff`/`.tif`）：直通 MinerU（`hybrid-auto-engine` / `vlm-auto-engine` / `pipeline`）。
+- **富排版办公文档**（`.doc`/`.docx`/`.ppt`/`.pptx`/`.wps`/`.odt`/`.rtf`）：默认经服务端隔离 LibreOffice（Conda `bin/libreoffice` + 独立 `-env:UserInstallation`）转 PDF 后入 MinerU 高精解析，保留转换后 PDF 供前端双向预览；可显式传 `backend=markitdown` 快速提取。
+- **结构化表格与网页/纯文本**（`.xlsx`/`.xls`/`.csv`/`.html`/`.htm`/`.txt`/`.md`/`.markdown`/`.json`/`.xml`）：默认走 MarkItDown 结构化直出（`openpyxl` / `xlrd` / `csv` / `MarkItDown`），统一生成 `full.md`、`result.md`、`result.json`、`content_list.json`；`.xlsx`/`.xls` 支持显式 `convert_office_to_pdf=true` 转 PDF 走视觉解析。
+- **`TIANSHU_ENABLED_ENGINES`** 默认值为 `mineru,markitdown`（零 NPU 显存开销），仍按需跳过音视频/PaddleOCR 等重型可选引擎。
+- **`scripts/submit.sh`** 默认使用 `--include-all-docs` 扫描全部富文档、办公与表格/网页格式（自动排除 `.txt`/`.md`/`.json`/`.xml` 零散纯文本以防误移）；可附加 `--no-include-all-docs --include-word` 仅处理 PDF/Word，或附加 `--include-text` 纳入纯文本。
+
 ### Word 分类处理（2026-10-14）
 
 `bash scripts/submit.sh http://部署地址:API端口` 默认增加 `--include-word`，递归处理 PDF、DOC、DOCX（扩展名不区分大小写）。PDF 直接提交；Word 使用当前 Python 环境 `bin/libreoffice`，在独立临时目录和独立用户配置中转 PDF，再用同一个 MinerU 后端解析。每份转换限时 300 秒，转换失败不会上传，也不会移除原件。XLSX、WPS、压缩包不在本次扫描范围。

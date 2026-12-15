@@ -18,9 +18,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, Union
 
+try:
+    from document_router import BATCH_DEFAULT_DOC_EXTENSIONS
+except ImportError:
+    from backend.document_router import BATCH_DEFAULT_DOC_EXTENSIONS
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_WATCH_EXTENSIONS = frozenset({".pdf", ".doc", ".docx"})
+DEFAULT_WATCH_EXTENSIONS = BATCH_DEFAULT_DOC_EXTENSIONS
 _HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _VALID_LINK_MODES = frozenset({"hardlink", "reference"})
 _HARDLINK_FALLBACK_ERRNOS = frozenset(
@@ -205,7 +210,7 @@ def resolve_libreoffice_binary(explicit: Optional[Path] = None) -> Path:
     raise RuntimeError(f"LibreOffice missing from Python environment ({env_candidate}) and PATH")
 
 
-def convert_word_to_pdf_isolated(
+def convert_office_to_pdf_isolated(
     source: Path,
     temp_dir: Path,
     timeout: int = 300,
@@ -214,8 +219,8 @@ def convert_word_to_pdf_isolated(
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
 ) -> Path:
     """
-    Convert a Word/Office document to PDF using an isolated LibreOffice UserInstallation
-    profile, enforcing a timeout and verifying the `%PDF-` magic header.
+    Convert an Office/WPS/ODT/RTF/Excel document to PDF using an isolated LibreOffice
+    UserInstallation profile, enforcing a timeout and verifying the `%PDF-` magic header.
     """
     source_path = Path(source)
     if not source_path.is_file():
@@ -252,16 +257,24 @@ def convert_word_to_pdf_isolated(
     )
 
     pdf_path = target_dir / f"{source_path.stem}.pdf"
+    if not pdf_path.is_file():
+        pdf_candidates = sorted(target_dir.glob("*.pdf"))
+        if len(pdf_candidates) == 1:
+            pdf_path = pdf_candidates[0]
     if result.returncode or not pdf_path.is_file():
         raise RuntimeError(
-            f"Word conversion failed: {source_path.name}: {result.stdout} {result.stderr}"
+            f"Office conversion failed: {source_path.name}: {result.stdout} {result.stderr}"
         )
 
     with pdf_path.open("rb") as stream:
         if stream.read(5) != b"%PDF-":
-            raise RuntimeError(f"Word conversion produced an invalid PDF: {source_path.name}")
+            raise RuntimeError(f"Office conversion produced an invalid PDF: {source_path.name}")
 
     return pdf_path
+
+
+# Backward-compatible alias for Word-only callers
+convert_word_to_pdf_isolated = convert_office_to_pdf_isolated
 
 
 class LocalWatchFolder:

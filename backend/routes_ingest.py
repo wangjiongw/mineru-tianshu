@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 try:
     from auth import Permission, User, require_permission
+    from document_router import resolve_document_route
     from local_ingest import (
         LocalIngestDisabledError,
         LocalPathForbiddenError,
@@ -30,6 +31,7 @@ try:
     from task_db import is_retryable_sqlite_busy
 except ImportError:
     from backend.auth import Permission, User, require_permission
+    from backend.document_router import resolve_document_route
     from backend.local_ingest import (
         LocalIngestDisabledError,
         LocalPathForbiddenError,
@@ -73,8 +75,8 @@ class LocalSubmitRequest(BaseModel):
     link_mode: Literal["hardlink", "reference"] = Field(
         "hardlink", description="零拷贝暂存模式: hardlink / reference"
     )
-    convert_office_to_pdf: bool = Field(
-        True, description="是否将 Office 文件转换为 PDF 后再处理"
+    convert_office_to_pdf: Optional[bool] = Field(
+        None, description="是否将 Office/Excel 文件转换为 PDF 后再处理（默认按文件类型智能路由）"
     )
     preserve_all_artifacts: bool = Field(
         False, description="是否保留全部 MinerU 原始与诊断产物"
@@ -124,11 +126,19 @@ def submit_local_task(
 
         source_format = source_path.suffix.lstrip(".").lower() or "unknown"
         options: Dict[str, Any] = dict(payload.options or {})
+        if payload.convert_office_to_pdf is not None:
+            options["convert_office_to_pdf"] = payload.convert_office_to_pdf
+        route = resolve_document_route(source_path, payload.backend, options)
+        effective_convert_office = (
+            payload.convert_office_to_pdf
+            if payload.convert_office_to_pdf is not None
+            else route.convert_to_pdf
+        )
         options.update(
             {
                 "lang": payload.lang,
                 "method": payload.method,
-                "convert_office_to_pdf": payload.convert_office_to_pdf,
+                "convert_office_to_pdf": effective_convert_office,
                 "preserve_all_artifacts": payload.preserve_all_artifacts,
                 "source_format": source_format,
                 "ingest_mode": actual_mode,

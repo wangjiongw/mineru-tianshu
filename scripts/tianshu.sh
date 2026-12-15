@@ -110,8 +110,8 @@ MINERU_INTER_OP_NUM_THREADS="${MINERU_INTER_OP_NUM_THREADS:-1}"
 RUSTFS_ENABLED="${RUSTFS_ENABLED:-false}"
 # 本机 vLLM 由本脚本直接托管，不需要每个任务探测 Docker socket。
 VLLM_DOCKER_CONTROLLER_ENABLED="${VLLM_DOCKER_CONTROLLER_ENABLED:-false}"
-# 可选引擎按需启用（默认仅启用 mineru，减少 Worker 启动耗时与内存占用；设为 all 启用全部引擎）
-TIANSHU_ENABLED_ENGINES="${TIANSHU_ENABLED_ENGINES:-mineru}"
+# 可选引擎按需启用（默认启用 mineru,markitdown 支持全主流本地文档；设为 all 启用全部引擎）
+TIANSHU_ENABLED_ENGINES="${TIANSHU_ENABLED_ENGINES:-mineru,markitdown}"
 # 日志单文件自动轮转阈值（字节，默认 100MB；0 表示不轮转）
 LOG_ROTATE_MAX_BYTES="${LOG_ROTATE_MAX_BYTES:-104857600}"
 
