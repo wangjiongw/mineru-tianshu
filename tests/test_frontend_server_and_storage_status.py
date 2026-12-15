@@ -120,3 +120,29 @@ def test_status_storage_treats_historical_task_errors_as_warning_not_failure(tmp
     )
     r_err = subprocess.run(["bash", "-c", ok_cmd, "test", str(SCRIPT)], env=env, capture_output=True, text=True)
     assert r_err.returncode == 1
+
+
+def test_api_server_supports_head_on_root_healthz_and_static_assets(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log(1);", encoding="utf-8")
+
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "tasks.db"))
+    monkeypatch.setenv("AUTH_DATABASE_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setenv("SERVE_STATIC_FRONTEND", "true")
+    monkeypatch.setenv("FRONTEND_DIST_DIR", str(dist))
+    import api_server
+
+    with TestClient(api_server.app) as client:
+        r_root = client.head("/")
+        assert r_root.status_code == 200
+        r_html = client.head("/", headers={"Accept": "text/html"})
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers.get("content-type", "")
+        r_asset = client.head("/assets/app.js")
+        assert r_asset.status_code == 200
+        r_healthz = client.head("/api/v1/healthz")
+        assert r_healthz.status_code == 200

@@ -206,10 +206,14 @@ REDIS_APPENDONLY="${REDIS_APPENDONLY:-no}"   # 是否开启 AOF 持久化（no=�
 # 调度器（孤儿任务恢复 + 队列监控）
 SCHEDULER_MONITOR_INTERVAL="${SCHEDULER_MONITOR_INTERVAL:-300}"   # 监控周期(秒,默认 5 分钟)
 SCHEDULER_HEALTH_INTERVAL="${SCHEDULER_HEALTH_INTERVAL:-900}"     # 健康检查周期(秒,默认 15 分钟)
-SCHEDULER_STALE_TIMEOUT="${SCHEDULER_STALE_TIMEOUT:-10}"          # 孤儿任务判定阈值(分钟,默认 10)
+SCHEDULER_STALE_TIMEOUT="${SCHEDULER_STALE_TIMEOUT:-60}"          # 孤儿任务判定阈值(分钟,默认 60，与 task_scheduler.py 安全下限一致)
 SCHEDULER_CLEANUP_DAYS="${SCHEDULER_CLEANUP_DAYS:-0}"             # 旧任务文件清理(天, 0=禁用;批量处理时必须关闭否则边跑边删)
 SCHEDULER_ORPHAN_RECOVERY_APPLY="${SCHEDULER_ORPHAN_RECOVERY_APPLY:-true}" # 本机批处理默认实际恢复; false 可退回审计模式
 SCHEDULER_ORPHAN_RECOVERY_BATCH_SIZE="${SCHEDULER_ORPHAN_RECOVERY_BATCH_SIZE:-500}"
+
+# 磁盘剩余空间保护阈值（GB；低于该值时 Worker 暂缓认领任务并输出告警，0=禁用）
+MIN_FREE_DISK_GB="${MIN_FREE_DISK_GB:-10}"
+export MIN_FREE_DISK_GB
 
 # PDF 自动拆分（降低单次推理峰值内存，缓解 worker 原生崩溃）
 PDF_SPLIT_ENABLED="${PDF_SPLIT_ENABLED:-true}"
@@ -448,11 +452,35 @@ select_api_port() {
     log_warn "API 端口 $original 不可用，自动改用 $API_PORT（前端/MCP 自动跟随）"
 }
 
+check_disk_headroom() {
+    local target_dir="${1:-$INSTANCE_DATA_DIR}"
+    local probe="$target_dir"
+    while [ ! -d "$probe" ] && [ "$probe" != "/" ] && [ -n "$probe" ]; do
+        probe="$(dirname "$probe")"
+    done
+    [ -d "$probe" ] || return 0
+    local avail_kb
+    avail_kb="$(df -Pk "$probe" 2>/dev/null | awk 'NR==2 {print $4}')"
+    [[ "$avail_kb" =~ ^[0-9]+$ ]] || return 0
+    local avail_gb=$((avail_kb / 1024 / 1024))
+    local min_gb="${MIN_FREE_DISK_GB:-10}"
+    [[ "$min_gb" =~ ^[0-9]+$ ]] || min_gb=10
+    if [ "$avail_gb" -lt 2 ]; then
+        log_error "磁盘可用空间严重不足: ${probe} 仅剩 ${avail_gb}GB (<2GB)，拒绝启动"
+        return 1
+    fi
+    if [ "$min_gb" -gt 0 ] && [ "$avail_gb" -lt "$min_gb" ]; then
+        log_warn "磁盘可用空间低于告警阈值: ${probe} 剩余 ${avail_gb}GB < MIN_FREE_DISK_GB=${min_gb}GB"
+    fi
+    return 0
+}
+
 preflight_start() {
     local target="$1" i port
     command -v setsid >/dev/null || { log_error "缺少 setsid (util-linux)，无法独立托管后台服务"; return 1; }
     validate_active_instance_indices || return 1
     [ -x "$PYTHON_BIN" ] || { log_error "Python 不可执行: $PYTHON_BIN"; return 1; }
+    check_disk_headroom "$INSTANCE_DATA_DIR" || return 1
     case "$target" in
         all|vllm|compute)
             if ! external_vllm_enabled; then
@@ -1287,6 +1315,11 @@ start_mcp() {
     API_BASE_URL="http://localhost:${API_PORT}" \
     MCP_PORT="$MCP_PORT" \
     MCP_HOST="0.0.0.0" \
+    TIANSHU_API_VERSION="$TIANSHU_API_VERSION" \
+    TIANSHU_RELEASE_VERSION="$TIANSHU_RELEASE_VERSION" \
+    TIANSHU_GIT_COMMIT="$TIANSHU_GIT_COMMIT" \
+    TIANSHU_GIT_DIRTY="$TIANSHU_GIT_DIRTY" \
+    TIANSHU_BUILD_TIME="$TIANSHU_BUILD_TIME" \
     nohup setsid ${PYTHON_BIN} mcp_server.py >> "$log_file" 2>&1 &
 
     local pid=$!
@@ -1296,7 +1329,7 @@ start_mcp() {
     sleep 3
 
     if pid_matches "$pid" "python.*mcp_server.py"; then
-        log_info "MCP Server 就绪 - http://0.0.0.0:${MCP_PORT}/mcp"
+        log_info "MCP Server 就绪 - http://0.0.0.0:${MCP_PORT}/sse (health: /health)"
     else
         log_error "MCP Server 启动失败，查看: $log_file"
         return 1
@@ -1317,8 +1350,8 @@ status_mcp() {
     echo -e "${CYAN}MCP Server (端口 ${MCP_PORT})${NC}"
     local pid_file="${API_LOG_DIR}/mcp.pid" pid
     pid="$(cat "$pid_file" 2>/dev/null)"
-    if mcp_process_matches "$pid" && curl -sS --max-time 5 "http://localhost:${MCP_PORT}/mcp" >/dev/null 2>&1; then
-        echo "  ✅ 运行中 (PID: ${pid}) - http://0.0.0.0:${MCP_PORT}/mcp"; return 0
+    if mcp_process_matches "$pid" && curl -fsS --max-time 5 "http://localhost:${MCP_PORT}/health" >/dev/null 2>&1; then
+        echo "  ✅ 运行中 (PID: ${pid}) - http://0.0.0.0:${MCP_PORT}/sse (health: /health)"; return 0
     fi
     echo "  ❌ 未运行或进程实例身份不匹配"; return 1
 }
@@ -1552,14 +1585,33 @@ stop_worker_process_tree() {
             [ -n "$start_time" ] || continue
             descendant_identities="$descendant_identities $pid:$start_time"
         done
+        # Signal the LitServe parent process first so its monitoring thread and SyncManager
+        # can tear down cleanly without BrokenPipeError tracebacks; signal any lingering
+        # descendants only if they survive the initial graceful window.
+        kill "$parent_pid" 2>/dev/null || true
+
+        local graceful_wait=$((timeout < 3 ? timeout : 3))
+        local remaining_wait=$((timeout - graceful_wait))
+        local _step
+        for _step in $(seq 1 "$graceful_wait"); do
+            survivors=""
+            pid_matches "$parent_pid" "$(worker_expected_cmd)" "$port" && survivors="$survivors $parent_pid"
+            for identity in $descendant_identities; do
+                pid="${identity%%:*}"
+                start_time="${identity#*:}"
+                pid_identity_matches "$pid" "$start_time" && survivors="$survivors $pid"
+            done
+            [ -z "$survivors" ] && break
+            sleep 1
+        done
+
         for identity in $descendant_identities; do
             pid="${identity%%:*}"
             start_time="${identity#*:}"
             pid_identity_matches "$pid" "$start_time" && kill "$pid" 2>/dev/null || true
         done
-        kill "$parent_pid" 2>/dev/null || true
 
-        for _ in $(seq 1 "$timeout"); do
+        for _step in $(seq 1 "$remaining_wait"); do
             survivors=""
             pid_matches "$parent_pid" "$(worker_expected_cmd)" "$port" && survivors="$survivors $parent_pid"
             for identity in $descendant_identities; do
@@ -2261,7 +2313,12 @@ stop_scheduler() {
 }
 
 status_scheduler() {
-    echo -e "${CYAN}Task Scheduler (孤儿恢复阈值 ${SCHEDULER_STALE_TIMEOUT}m)${NC}"
+    local effective_timeout="${SCHEDULER_STALE_TIMEOUT:-60}"
+    local timeout_label="${effective_timeout}m"
+    if [[ "$effective_timeout" =~ ^[0-9]+$ ]] && [ "$effective_timeout" -lt 60 ]; then
+        timeout_label="生效 60m, 配置 ${effective_timeout}m"
+    fi
+    echo -e "${CYAN}Task Scheduler (孤儿恢复阈值 ${timeout_label})${NC}"
     local pid_file="${SCHEDULER_LOG_DIR}/scheduler.pid"
     if pid_file_owns_instance "$pid_file" "python.*task_scheduler.py"; then
         echo "  ✅ 运行中 (PID: $(cat "$pid_file"))"
@@ -2704,7 +2761,7 @@ start_storage() {
     mkdir -p "$MINERU_STORAGE_DIR" || return 1
     if [ "${TIANSHU_STORAGE_AUTORESTART:-0}" != 1 ]; then rm -f "$MINERU_STORAGE_DIR/disabled"; fi
     [ ! -f "$MINERU_STORAGE_DIR/disabled" ] || return 0
-    storage_running && { log_info "Storage 已运行"; return 0; }
+    storage_running && { [ "${TIANSHU_STORAGE_AUTORESTART:-0}" = 1 ] || log_info "Storage 已运行"; return 0; }
     [ -r "$MINERU_PDF_LEDGER" ] && [ -r "$MINERU_STORAGE_CONFIG" ] || { log_error "Storage ledger/config 缺失"; return 1; }
     "$MINERU_STORAGE_PYTHON" - "$MINERU_STORAGE_TOOLS" "$MINERU_STORAGE_DIR" <<'INIT' || return 1
 import sys

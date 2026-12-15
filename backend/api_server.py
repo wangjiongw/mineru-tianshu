@@ -23,7 +23,7 @@ from typing import Optional
 from urllib.parse import quote, unquote
 
 import uvicorn
-from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException, Query, Depends, APIRouter
+from fastapi import FastAPI, Request, Response, UploadFile, File, Form, HTTPException, Query, Depends, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from loguru import logger
@@ -298,13 +298,22 @@ def process_markdown_images_legacy(md_content: str, image_dir: Path, result_path
         return md_content
 
 
-@app.get("/", tags=["系统信息"])
+@app.api_route("/", methods=["GET", "HEAD"], tags=["系统信息"])
 async def root(request: Request = None):
-    """API根路径；当启用静态前端且浏览器请求 HTML 时直接返回前端入口。"""
+    """API根路径；支持 GET/HEAD，当启用静态前端且浏览器请求 HTML 时直接返回前端入口。"""
     if request is not None and _static_frontend_enabled():
         accept = request.headers.get("accept", "")
         if "text/html" in accept and "application/json" not in accept:
-            return FileResponse(str(_frontend_dist_dir() / "index.html"), media_type="text/html")
+            index_html = _frontend_dist_dir() / "index.html"
+            if request.method == "HEAD":
+                stat = index_html.stat()
+                return Response(
+                    status_code=200,
+                    headers={"content-length": str(stat.st_size), "content-type": "text/html"},
+                )
+            return FileResponse(str(index_html), media_type="text/html")
+    if request is not None and request.method == "HEAD":
+        return Response(status_code=200, headers={"content-type": "application/json"})
     return {
         "service": "MinerU Tianshu",
         "version": RELEASE_VERSION,
@@ -1323,7 +1332,7 @@ def version_info():
     return {**get_version_info(), "pdf_storage": runtime_status(), "result_storage": result_runtime_status()}
 
 
-@router.get("/healthz", tags=["系统信息"])
+@router.api_route("/healthz", methods=["GET", "HEAD"], tags=["系统信息"])
 def healthz_check():
     """轻量存活与依赖探针：不扫描全表，适用于高频探活与 Watchdog。"""
     try:
@@ -1471,9 +1480,9 @@ def root_prometheus_metrics(request: Request):
     return routes_workers.prometheus_metrics(request)
 
 
-@app.get("/{full_path:path}", include_in_schema=False)
-def serve_static_frontend(full_path: str):
-    """生产模式静态前端托管（SPA history fallback），不影响 /api 与文档路由。"""
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+def serve_static_frontend(full_path: str, request: Request):
+    """生产模式静态前端托管（SPA history fallback），支持 GET/HEAD 且不影响 /api 与文档路由。"""
     if not _static_frontend_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
 
@@ -1485,11 +1494,17 @@ def serve_static_frontend(full_path: str):
 
     dist_dir = _frontend_dist_dir()
     candidate = (dist_dir / normalized).resolve()
-    if normalized and candidate.is_relative_to(dist_dir) and candidate.is_file():
-        media_type, _ = mimetypes.guess_type(candidate)
-        return FileResponse(str(candidate), media_type=media_type)
-
-    return FileResponse(str(dist_dir / "index.html"), media_type="text/html")
+    target = candidate if (normalized and candidate.is_relative_to(dist_dir) and candidate.is_file()) else (dist_dir / "index.html")
+    media_type, _ = mimetypes.guess_type(target)
+    if target.name == "index.html":
+        media_type = media_type or "text/html"
+    if request.method == "HEAD":
+        stat = target.stat()
+        headers = {"content-length": str(stat.st_size)}
+        if media_type:
+            headers["content-type"] = media_type
+        return Response(status_code=200, headers=headers)
+    return FileResponse(str(target), media_type=media_type)
 
 
 logger.info(f"📁 File service mounted: /api/v1/files/output -> {OUTPUT_DIR}")

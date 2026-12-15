@@ -345,9 +345,10 @@ class TianshuConfig:
     pdf_split_chunk_size: int = 50
     scheduler_monitor_interval: int = 300
     scheduler_health_interval: int = 900
-    scheduler_stale_timeout: int = 10
+    scheduler_stale_timeout: int = 60
     scheduler_cleanup_days: int = 0
     scheduler_orphan_recovery_apply: bool = True
+    min_free_disk_gb: int = 10
 
     # Raw normalization errors carried from load()
     _load_errors: list[str] = field(default_factory=list, repr=False, compare=False)
@@ -556,9 +557,10 @@ class TianshuConfig:
             pdf_split_chunk_size=_parse_int(merged.get("PDF_SPLIT_CHUNK_SIZE"), 50),
             scheduler_monitor_interval=_parse_int(merged.get("SCHEDULER_MONITOR_INTERVAL"), 300),
             scheduler_health_interval=_parse_int(merged.get("SCHEDULER_HEALTH_INTERVAL"), 900),
-            scheduler_stale_timeout=_parse_int(merged.get("SCHEDULER_STALE_TIMEOUT"), 10),
+            scheduler_stale_timeout=_parse_int(merged.get("SCHEDULER_STALE_TIMEOUT"), 60),
             scheduler_cleanup_days=_parse_int(merged.get("SCHEDULER_CLEANUP_DAYS"), 0),
             scheduler_orphan_recovery_apply=_parse_bool(merged.get("SCHEDULER_ORPHAN_RECOVERY_APPLY"), True),
+            min_free_disk_gb=_parse_int(merged.get("MIN_FREE_DISK_GB"), 10),
             _load_errors=norm_errors,
         )
 
@@ -646,6 +648,7 @@ class TianshuConfig:
             "scheduler_stale_timeout": self.scheduler_stale_timeout,
             "scheduler_cleanup_days": self.scheduler_cleanup_days,
             "scheduler_orphan_recovery_apply": self.scheduler_orphan_recovery_apply,
+            "min_free_disk_gb": self.min_free_disk_gb,
         }
 
     def discover_vllm_bins(self) -> list[Path]:
@@ -843,6 +846,7 @@ class TianshuConfig:
                 f"export SCHEDULER_STALE_TIMEOUT={self.scheduler_stale_timeout}",
                 f"export SCHEDULER_CLEANUP_DAYS={self.scheduler_cleanup_days}",
                 f"export SCHEDULER_ORPHAN_RECOVERY_APPLY={'true' if self.scheduler_orphan_recovery_apply else 'false'}",
+                f"export MIN_FREE_DISK_GB={self.min_free_disk_gb}",
                 "",
             ]
         )

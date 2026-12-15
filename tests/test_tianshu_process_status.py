@@ -1449,5 +1449,36 @@ class TianshuProcessStatusTests(unittest.TestCase):
                         break
                     time.sleep(.02)
 
+    def test_status_mcp_probes_health_and_autorestart_storage_is_silent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api_dir = root / "api"
+            api_dir.mkdir()
+            (api_dir / "mcp.pid").write_text("4242")
+            curl_calls = root / "curl.calls"
+            result = run_bash(
+                f'API_LOG_DIR="{api_dir}"; MCP_PORT=8002; '
+                'mcp_process_matches() { [ "$1" = "4242" ]; }; '
+                f'curl() {{ printf "%s\\n" "$*" >> "{curl_calls}"; return 0; }}; '
+                'status_mcp',
+                root,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("http://localhost:8002/health", curl_calls.read_text())
+            self.assertNotIn("/mcp", curl_calls.read_text())
+
+            storage_dir = root / "storage"
+            storage_dir.mkdir()
+            silent_res = run_bash(
+                f'MINERU_PDF_LEDGER="{root}/ledger.db"; MINERU_STORAGE_DIR="{storage_dir}"; '
+                'TIANSHU_STORAGE_AUTORESTART=1; storage_running() { return 0; }; start_storage',
+                root,
+            )
+            self.assertEqual(silent_res.returncode, 0, silent_res.stderr)
+            self.assertNotIn("Storage 已运行", silent_res.stdout)
+
+            default_timeout = run_bash('echo "$SCHEDULER_STALE_TIMEOUT"', root)
+            self.assertEqual(default_timeout.stdout.strip(), "60")
+
 if __name__ == "__main__":
     unittest.main()

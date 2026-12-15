@@ -34,6 +34,12 @@ MAX_FILE_SIZE_BYTES = int(os.getenv("MAX_FILE_SIZE", "0"))  # 0 = 不限制
 MAX_FILE_SIZE_MB = MAX_FILE_SIZE_BYTES / (1024 * 1024) if MAX_FILE_SIZE_BYTES > 0 else 0
 import uvicorn
 
+_BACKEND_DIR = str(Path(__file__).resolve().parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from version_info import RELEASE_VERSION, get_version_info
+
 # API 配置（从环境变量读取）
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
 
@@ -684,7 +690,8 @@ async def main():
             {
                 "status": "healthy",
                 "service": "MinerU Tianshu MCP Server",
-                "version": "1.0.0",
+                "version": RELEASE_VERSION,
+                "build": get_version_info(),
                 "endpoints": {"sse": "/sse", "messages": "/messages (POST)", "health": "/health"},
                 "tools": ["parse_document", "get_task_status", "list_tasks", "get_queue_stats"],
                 "api_base_url": API_BASE_URL,
@@ -696,8 +703,8 @@ async def main():
         routes=[
             Route("/sse", endpoint=handle_sse),
             Route("/messages", endpoint=handle_messages, methods=["POST"]),
-            Route("/health", endpoint=health_check, methods=["GET"]),
-            Route("/", endpoint=health_check, methods=["GET"]),  # 根路径也返回健康检查
+            Route("/health", endpoint=health_check, methods=["GET", "HEAD"]),
+            Route("/", endpoint=health_check, methods=["GET", "HEAD"]),  # 根路径也返回健康检查
         ]
     )
 
