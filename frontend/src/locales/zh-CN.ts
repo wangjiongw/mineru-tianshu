@@ -183,7 +183,7 @@ export default {
     resetConfig: '恢复默认设置',
     priorityLabel: '任务优先级',
     priorityHint: '（0-100，数字越大越优先）',
-    supportedFormatsHint: '支持 PDF、图片、Word、Excel、PowerPoint、HTML、音频（MP3/WAV/M4A）、视频（MP4/AVI/MKV/MOV）、生物序列（FASTA/GenBank）等多种格式',
+    supportedFormatsHint: '支持 PDF、图片、Word/PPT/WPS/ODT/RTF（自动转 PDF 高精解析）、Excel (.xlsx/.xls)/CSV/HTML/TXT/MD/JSON/XML（结构化直出）等主流文档',
     enableFormulaRecognition: '启用公式识别',
     enableTableRecognition: '启用表格识别',
     tableRecognitionDisabledHint: '禁用后，表格将显示为图片。',
@@ -226,8 +226,10 @@ export default {
     processingWait: '请稍候，解析完成后将自动显示结果...',
 
     // Backend options
-    backendAuto: '🎯 自动选择（推荐，根据文件类型自动选择最佳引擎）',
-    backendAutoHint: '🎯 自动选择: 系统会根据文件扩展名智能选择最合适的引擎进行处理',
+    backendAuto: '🎯 自动选择（推荐，按格式智能分流：视觉走 MinerU / 办公转 PDF / 表格文本走 MarkItDown）',
+    backendAutoHint: '🎯 智能分流: PDF/图片直通 MinerU；Word/PPT/WPS/ODT/RTF 自动隔离转 PDF 后走 MinerU；Excel/CSV/HTML/纯文本走 MarkItDown 结构化直出',
+    backendMarkItDown: '⚡ MarkItDown（结构化直出 / 办公快提）',
+    backendMarkItDownHint: '⚡ MarkItDown: 毫秒级结构化直出 Excel (.xlsx/.xls)/CSV/HTML/纯文本，也可用于 Word/PPT 快速提取（不经过 OCR）',
     backendPipeline: 'MinerU Pipeline（传统多模型管道）',
     backendPipelineHint: '🚀 速度快、无幻觉，适合标准文档',
     backendVlmAutoEngine: 'MinerU VLM Auto（视觉大模型）',

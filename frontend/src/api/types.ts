@@ -109,6 +109,7 @@ export type TaskStatus = 'pending' | 'processing' | 'merging' | 'completed' | 'f
 // 后端类型
 export type Backend =
   | 'auto'              // 自动选择引擎
+  | 'markitdown'        // MarkItDown 结构化直出 (Excel/CSV/HTML/纯文本/快速 Office 提取)
   | 'pipeline'          // MinerU Pipeline (传统多模型管道)
   | 'vlm-auto-engine'   // MinerU VLM 自动 (视觉大模型 - 本地)
   | 'hybrid-auto-engine'// MinerU 混合高精度 (本地)

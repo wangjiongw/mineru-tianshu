@@ -29,10 +29,25 @@
             <FileUploader
               ref="fileUploader"
               :multiple="true"
+              :accept="supportedDocumentAccept"
               :acceptHint="$t('task.supportedFormatsHint')"
               @update:files="onFilesChange"
               class="flex-1"
             />
+
+            <div v-if="fileRouteSummaries.length > 0" class="mt-4 p-3 rounded-lg bg-blue-50/70 border border-blue-100 space-y-1.5">
+              <div class="text-xs font-semibold text-blue-800">智能路由预览</div>
+              <div
+                v-for="item in fileRouteSummaries"
+                :key="item.name"
+                class="flex items-center justify-between gap-2 text-xs text-blue-900"
+              >
+                <span class="truncate font-medium" :title="item.name">{{ item.name }}</span>
+                <span class="shrink-0 px-1.5 py-0.5 rounded bg-white border border-blue-200 text-[11px] font-mono text-blue-700">
+                  {{ item.routeLabel }}
+                </span>
+              </div>
+            </div>
             
             <div class="mt-6 pt-6 border-t border-gray-100">
               <button
@@ -100,6 +115,10 @@
                       <option value="pipeline">{{ $t('task.backendPipeline') }}</option>
                       <option value="hybrid-auto-engine">{{ $t('task.backendHybridAutoEngine') }}</option>
                       <option value="vlm-auto-engine">{{ $t('task.backendVlmAutoEngine') }}</option>
+                    </optgroup>
+
+                    <optgroup label="Structured / Fast Office">
+                      <option value="markitdown">{{ $t('task.backendMarkItDown') }}</option>
                     </optgroup>
 
                     <optgroup label="MinerU (Remote Client)">
@@ -526,10 +545,35 @@ const isHttpClientBackend = computed(() => ['vlm-http-client', 'hybrid-http-clie
 
 const showLanguageOption = computed(() => isMinerUBackend.value || ['paddleocr-vl', 'paddleocr-vl-vllm', 'sensevoice', 'auto'].includes(config.backend))
 
+// 支持的主流文档扩展名
+const supportedDocumentAccept = '.pdf,.png,.jpg,.jpeg,.webp,.bmp,.tiff,.tif,.doc,.docx,.ppt,.pptx,.wps,.odt,.rtf,.xlsx,.xls,.csv,.html,.htm,.txt,.md,.markdown,.json,.xml'
+const officeToPdfExts = new Set(['.doc', '.docx', '.ppt', '.pptx', '.wps', '.odt', '.rtf'])
+const spreadsheetWebExts = new Set(['.xlsx', '.xls', '.csv', '.html', '.htm', '.txt', '.md', '.markdown', '.json', '.xml'])
+const excelExts = new Set(['.xlsx', '.xls'])
+
+const fileRouteSummaries = computed(() => {
+  return files.value.slice(0, 8).map((file) => {
+    const dot = file.name.lastIndexOf('.')
+    const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : ''
+    let routeLabel = `MinerU (${config.backend === 'auto' ? 'hybrid' : config.backend})`
+    if (config.backend === 'markitdown') {
+      routeLabel = 'MarkItDown 结构化直出'
+    } else if (officeToPdfExts.has(ext) && (config.backend === 'auto' || isMinerUBackend.value)) {
+      routeLabel = 'LibreOffice→PDF→MinerU'
+    } else if (spreadsheetWebExts.has(ext) && (config.backend === 'auto' || isMinerUBackend.value)) {
+      routeLabel = (config.convert_office_to_pdf && excelExts.has(ext))
+        ? 'LibreOffice→PDF→MinerU'
+        : 'MarkItDown 结构化直出'
+    }
+    return { name: file.name, routeLabel }
+  })
+})
+
 // 动态 Hint
 const currentBackendHint = computed(() => {
   const map: Record<string, string> = {
     'auto': t('task.backendAutoHint'),
+    'markitdown': t('task.backendMarkItDownHint'),
     'pipeline': t('task.backendPipelineHint'),
     'vlm-auto-engine': t('task.backendVLMAutoHint'),
     'hybrid-auto-engine': t('task.backendHybridAutoHint'),
@@ -643,6 +687,7 @@ async function submitTasks() {
     try {
       const submitConfig = { ...config }
       if (submitConfig.end_page === undefined) delete (submitConfig as any).end_page
+      if (!submitConfig.convert_office_to_pdf) delete (submitConfig as any).convert_office_to_pdf
       
       const response = await taskStore.submitTask({ file: files.value[i], ...submitConfig })
       submitProgress.value[i].success = true; submitProgress.value[i].taskId = response.task_id
