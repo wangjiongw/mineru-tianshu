@@ -173,7 +173,7 @@ Word 输出保留原相对父目录，以完整文件名作为结果目录，例
 
 - **配置核对与校验**：`bash scripts/tianshu.sh config show [--json]` 查看当前生效配置，`bash scripts/tianshu.sh config validate` 校验路径与依赖。`DATA_ROOT`、`VLLM_MODEL_PATH`、`REDIS_PORT`、`REDIS_PASSWORD` 等均支持通过 `runtime_config/tianshu.env` 或环境变量覆盖。
 - **结构化状态输出**：`bash scripts/tianshu.sh status --json [--strict]` 输出机器可读 JSON 状态；API 探活与 watchdog 默认使用轻量 `GET /api/v1/healthz`（不扫全表），兼容未重启旧版 API 的 404 回退。
-- **静态前端托管**：生产模式 `FRONTEND_MODE=static`（默认）由 API Server 直接托管 `frontend/dist`（同端口访问 `http://localhost:${API_PORT}/`，无需常驻 Vite 开发进程）；需要本地开发热重载时可执行 `bash scripts/tianshu.sh start frontend --dev`。
+- **前后端分离静态托管**：生产模式 `FRONTEND_MODE=static`（默认）在 `FRONTEND_PORT`（默认 `3000`）启动轻量 `backend/frontend_server.py` 托管 `frontend/dist` 并将 `/api/*` 反向代理至 `API_PORT`（如 `8001`），API 端口保持纯接口服务（`SERVE_STATIC_FRONTEND=false`）；需要本地开发热重载时可执行 `bash scripts/tianshu.sh start frontend --dev`。
 - **日志追加与自动轮转**：服务重启不再截断覆盖旧日志，超过 `LOG_ROTATE_MAX_BYTES`（默认 100MB）时自动按时间戳轮转归档。
 - **按需引擎加载**：`TIANSHU_ENABLED_ENGINES` 默认 `mineru`，跳过音频/视频/PaddleOCR 等非核心引擎启动开销；设为 `all` 或逗号分隔列表可按需启用。
 

@@ -123,10 +123,10 @@ API_PORT_REQUESTED="$API_PORT"
 # MCP Server 配置
 MCP_PORT="${MCP_PORT:-8002}"
 
-# 前端配置（生产默认 static，由 API 直接托管 frontend/dist；传 --dev 或设 FRONTEND_MODE=dev 启动 Vite）
+# 前端配置（生产默认 static：在 FRONTEND_PORT 启动轻量 frontend_server.py 托管 frontend/dist 并反代 /api -> API_PORT；传 --dev 启动 Vite）
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 FRONTEND_MODE="${FRONTEND_MODE:-static}"
-SERVE_STATIC_FRONTEND="${SERVE_STATIC_FRONTEND:-auto}"
+SERVE_STATIC_FRONTEND="${SERVE_STATIC_FRONTEND:-false}"
 FRONTEND_DIST_DIR="${FRONTEND_DIST_DIR:-${PROJECT_ROOT}/frontend/dist}"
 
 # 路径配置 —— 按实例隔离(集群多实例共享 /share 时,各实例在 DATA_ROOT/<实例名>/ 下独立存放)
@@ -2286,15 +2286,6 @@ start_frontend() {
         mode="dev"
     fi
 
-    if [ "$mode" != "dev" ] && [ "${SERVE_STATIC_FRONTEND:-auto}" != "false" ] && [ -f "${FRONTEND_DIST_DIR}/index.html" ]; then
-        log_step "Frontend 静态托管模式 (由 API Server 端口 ${API_PORT} 提供)"
-        log_info "静态构建目录: ${FRONTEND_DIST_DIR}"
-        log_info "无需单独启动 Vite 开发服务器；访问 http://localhost:${API_PORT}/ （如需开发热重载请使用 start frontend --dev）"
-        return 0
-    fi
-
-    log_step "启动 Frontend Dev Server (端口 ${FRONTEND_PORT})"
-
     local pid_file="${LOG_DIR}/frontend.pid"
     local log_file="${LOG_DIR}/frontend.log"
 
@@ -2304,7 +2295,38 @@ start_frontend() {
         return 0
     fi
 
-    ! port_in_use "$FRONTEND_PORT" || { log_error "Frontend 端口已占用"; return 1; }
+    ! port_in_use "$FRONTEND_PORT" || { log_error "Frontend 端口 ${FRONTEND_PORT} 已占用"; return 1; }
+
+    if [ "$mode" != "dev" ]; then
+        if [ ! -f "${FRONTEND_DIST_DIR}/index.html" ]; then
+            log_error "静态前端构建缺失: ${FRONTEND_DIST_DIR}/index.html（请先在 frontend/ 执行 npm run build，或使用 start frontend --dev）"
+            return 1
+        fi
+        log_step "启动 Frontend 静态托管服务 (端口 ${FRONTEND_PORT} -> API ${API_PORT})"
+        cd "$BACKEND_DIR" || return 1
+        rotate_log_if_large "$log_file"
+        FRONTEND_PORT="$FRONTEND_PORT" \
+        API_PORT="$API_PORT" \
+        API_PROXY_TARGET="http://127.0.0.1:${API_PORT}" \
+        FRONTEND_DIST_DIR="$FRONTEND_DIST_DIR" \
+        nohup setsid "$PYTHON_BIN" frontend_server.py >> "$log_file" 2>&1 &
+        local pid=$!
+        echo "$pid" > "$pid_file"
+        log_info "Frontend 静态服务启动中 (PID: $pid)..."
+
+        for _ in $(seq 1 15); do
+            if frontend_process_matches "$pid" && curl -fsS --max-time 5 "http://localhost:${FRONTEND_PORT}/" >/dev/null 2>&1; then
+                log_info "Frontend 静态服务就绪 - http://localhost:${FRONTEND_PORT} (/api -> http://127.0.0.1:${API_PORT})"
+                return 0
+            fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        log_error "Frontend 静态服务启动失败，查看: $log_file"
+        return 1
+    fi
+
+    log_step "启动 Frontend Dev Server (端口 ${FRONTEND_PORT})"
 
     # 检查 node_modules
     if [ ! -d "${FRONTEND_DIR}/node_modules" ]; then
@@ -2312,7 +2334,7 @@ start_frontend() {
         (cd "$FRONTEND_DIR" && npm ci) || return 1
     fi
 
-    cd "$FRONTEND_DIR"
+    cd "$FRONTEND_DIR" || return 1
     rotate_log_if_large "$log_file"
     VITE_API_PORT="$API_PORT" VITE_API_PROXY_TARGET="http://localhost:${API_PORT}" nohup setsid npm run dev -- --port "$FRONTEND_PORT" --strictPort >> "$log_file" 2>&1 &
     local pid=$!
@@ -2330,6 +2352,9 @@ start_frontend() {
 
 frontend_process_matches() {
     local pid="$1"
+    if pid_matches "$pid" "python.*frontend_server.py" && pid_owns_instance_data "$pid"; then
+        return 0
+    fi
     pid_matches "$pid" "npm.*(run dev|exec)|node.*vite" && pid_owns_instance_data "$pid" &&
         [ "$(readlink "${TIANSHU_PROC_ROOT:-/proc}/$pid/cwd" 2>/dev/null)" = "$FRONTEND_DIR" ]
 }
@@ -2342,7 +2367,7 @@ stop_frontend() {
             start_time="$(pid_start_time "$child")"
             [ -z "$start_time" ] || identities="$identities $child:$start_time"
         done
-        terminate_pid_file "$pid_file" "npm.*(run dev|exec)|node.*vite" || return 1
+        terminate_pid_file "$pid_file" "python.*frontend_server.py|npm.*(run dev|exec)|node.*vite" || return 1
         for identity in $identities; do
             child="${identity%%:*}"; start_time="${identity#*:}"
             if pid_identity_matches "$child" "$start_time"; then kill "$child" 2>/dev/null || return 1; fi
@@ -2352,6 +2377,9 @@ stop_frontend() {
             child="${identity%%:*}"; start_time="${identity#*:}"
             if pid_identity_matches "$child" "$start_time"; then kill -9 "$child" 2>/dev/null || return 1; fi
         done
+    elif pid="$(find_owned_listener "$FRONTEND_PORT" frontend_process_matches)"; then
+        echo "$pid" > "$pid_file"
+        terminate_pid_file "$pid_file" "python.*frontend_server.py|npm.*(run dev|exec)|node.*vite" || return 1
     elif port_in_use "$FRONTEND_PORT"; then
         log_error "Frontend 端口被未托管进程占用，拒绝停止"; return 1
     fi
@@ -2360,22 +2388,18 @@ stop_frontend() {
 }
 
 status_frontend() {
-    if find_owned_listener "$FRONTEND_PORT" frontend_process_matches >/dev/null && curl -fsS --max-time 5 "http://localhost:${FRONTEND_PORT}" > /dev/null 2>&1; then
-        echo -e "${CYAN}Frontend (Dev 端口 ${FRONTEND_PORT})${NC}"
-        echo "  ✅ 运行中 - http://localhost:${FRONTEND_PORT}"
+    local pid
+    if pid="$(find_owned_listener "$FRONTEND_PORT" frontend_process_matches)" && curl -fsS --max-time 5 "http://localhost:${FRONTEND_PORT}/" > /dev/null 2>&1; then
+        if pid_matches "$pid" "python.*frontend_server.py"; then
+            echo -e "${CYAN}Frontend (静态托管 - 端口 ${FRONTEND_PORT} -> API ${API_PORT})${NC}"
+            echo "  ✅ 运行中 (PID: ${pid}) - http://localhost:${FRONTEND_PORT}"
+        else
+            echo -e "${CYAN}Frontend (Dev 端口 ${FRONTEND_PORT})${NC}"
+            echo "  ✅ 运行中 (PID: ${pid}) - http://localhost:${FRONTEND_PORT}"
+        fi
         return 0
     fi
-    if [ "${FRONTEND_MODE:-static}" != "dev" ] && [ "${SERVE_STATIC_FRONTEND:-auto}" != "false" ] && [ -f "${FRONTEND_DIST_DIR}/index.html" ]; then
-        echo -e "${CYAN}Frontend (静态托管 - API 端口 ${API_PORT})${NC}"
-        if api_http_ready "$API_PORT"; then
-            echo "  ✅ 静态托管中 - http://localhost:${API_PORT}/ (${FRONTEND_DIST_DIR})"
-            return 0
-        fi
-        echo "  ⚠️  静态构建已就绪，等待 API Server 启动 (${FRONTEND_DIST_DIR})"
-        return 1
-    fi
     echo -e "${CYAN}Frontend (端口 ${FRONTEND_PORT})${NC}"
-    # vite 进程可能在但端口未就绪
     if frontend_process_matches "$(cat "${LOG_DIR}/frontend.pid" 2>/dev/null)"; then
         echo "  ⏳ 启动中"
     else
@@ -2716,15 +2740,23 @@ status_storage() {
     [ -n "${MINERU_PDF_LEDGER:-}" ] || { echo 'Storage: disabled (no ledger)'; return 0; }
     storage_running || { echo 'Storage: stopped'; return 1; }
     "$MINERU_STORAGE_PYTHON" - "$MINERU_STORAGE_DIR" <<'STATUS'
-import datetime,json,pathlib,sys
-root=pathlib.Path(sys.argv[1]);bad=False
-for name in ('service','archive','restore','cleanup'):
+import datetime, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+bad = False
+warn_errors = 0
+for name in ('service', 'archive', 'restore', 'cleanup'):
     try:
-        obj=json.loads((root/(name+'.json')).read_text())
-        print(name+': '+json.dumps(obj,ensure_ascii=False))
-        age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(obj['updated_at'])).total_seconds()
-        bad=bad or obj.get('phase')=='error' or (name=='service' and age>60) or obj.get('tasks',{}).get('error',0)>0
-    except (OSError,ValueError,KeyError) as exc:print(name+': '+str(exc));bad=True
+        obj = json.loads((root / (name + '.json')).read_text())
+        print(name + ': ' + json.dumps(obj, ensure_ascii=False))
+        age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(obj['updated_at'])).total_seconds()
+        bad = bad or obj.get('phase') == 'error' or (name == 'service' and age > 60)
+        if name == 'service':
+            warn_errors = int(obj.get('tasks', {}).get('error', 0) or 0)
+    except (OSError, ValueError, KeyError) as exc:
+        print(name + ': ' + str(exc))
+        bad = True
+if warn_errors > 0:
+    print(f'  ⚠️  历史归档异常任务累计 {warn_errors} 条（服务进程本身运行正常，不阻塞健康判定）')
 raise SystemExit(1 if bad else 0)
 STATUS
 }

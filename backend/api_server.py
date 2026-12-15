@@ -208,8 +208,8 @@ def _frontend_dist_dir() -> Path:
 
 
 def _static_frontend_enabled() -> bool:
-    setting = os.getenv("SERVE_STATIC_FRONTEND", "auto").strip().lower()
-    if setting in ("0", "false", "no", "off"):
+    setting = os.getenv("SERVE_STATIC_FRONTEND", "false").strip().lower()
+    if setting in ("", "0", "false", "no", "off"):
         return False
     return (_frontend_dist_dir() / "index.html").is_file()
 

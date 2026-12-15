@@ -304,7 +304,7 @@ class TianshuConfig:
     frontend_mode: str = "static"
     frontend_port: int = 3000
     frontend_dist_dir: str = ""
-    serve_static_frontend: str = "auto"
+    serve_static_frontend: str = "false"
 
     # Redis & Queue
     redis_enabled: bool = True
@@ -523,7 +523,7 @@ class TianshuConfig:
             frontend_mode=_get("FRONTEND_MODE", "static"),
             frontend_port=_parse_int(merged.get("FRONTEND_PORT"), 3000),
             frontend_dist_dir=_get("FRONTEND_DIST_DIR", f"{project_root_str}/frontend/dist"),
-            serve_static_frontend=_get("SERVE_STATIC_FRONTEND", "auto"),
+            serve_static_frontend=_get("SERVE_STATIC_FRONTEND", "false"),
             redis_enabled=_parse_bool(merged.get("REDIS_QUEUE_ENABLED"), True),
             redis_host=_get("REDIS_HOST", "localhost"),
             redis_port=_parse_int(merged.get("REDIS_PORT"), 6379),
