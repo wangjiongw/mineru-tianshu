@@ -55,6 +55,7 @@ minio>=7.2.0
 redis>=5.0.0
 markitdown>=0.1.4
 openpyxl>=3.1.0
+xlrd>=2.0.1
 python-docx>=1.1.0
 pypptx-with-oxml>=1.0.0
 attrdict>=2.0.1
