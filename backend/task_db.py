@@ -471,8 +471,13 @@ class TaskDB:
                     completed_at TIMESTAMP
                 )
             """)
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_batch_status ON tasks(batch_id, status)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_batches_user_created ON batches(user_id, created_at DESC)")
+            # Avoid full-table index builds during startup on multi-GB production DBs;
+            # create immediately for fresh/empty DBs and otherwise defer to ensure_queue_indexes().
+            if cursor.execute("SELECT 1 FROM tasks LIMIT 1").fetchone() is None:
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_batch_status ON tasks(batch_id, status) WHERE batch_id IS NOT NULL"
+                )
 
             # Artifact policy changes the physical result set and must be part
             # of logical-task deduplication. Rebuild only the legacy index so
@@ -516,6 +521,11 @@ class TaskDB:
             CREATE INDEX IF NOT EXISTS idx_tasks_parent_status_nonnull
             ON tasks(parent_task_id, status)
             WHERE parent_task_id IS NOT NULL
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_tasks_batch_status
+            ON tasks(batch_id, status)
+            WHERE batch_id IS NOT NULL
             """,
             """
             CREATE INDEX IF NOT EXISTS idx_tasks_terminal_completed_at
