@@ -30,7 +30,7 @@ print(json.dumps({"args": sys.argv[1:], "user": os.getenv("TIANSHU_USER"),
     assert args[args.index('--output-root') + 1] == str(ROOT / 'output')
     assert args[args.index('--base-url') + 1] == 'http://mineru.example:8001'
     assert '--recursive' in args and '--no-resume' not in args
-    assert '--include-word' in args and '--move-source' in args
+    assert '--include-all-docs' in args and '--move-source' in args
     assert data['token'] == 'test-token'
     assert data['proxies'] == {} and data['no_proxy'] == data['NO_PROXY'] == '*'
     env.pop('TIANSHU_TOKEN')
