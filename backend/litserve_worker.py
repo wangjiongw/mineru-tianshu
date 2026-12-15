@@ -395,6 +395,21 @@ class MinerUWorkerAPI(ls.LitAPI):
         # 初始化控制器
         self.vllm_controller = VLLMController()
 
+    def __getstate__(self):
+        """LitServe 使用 spawn 多进程，序列化时剥离不可 pickle 的线程同步原语。"""
+        state = self.__dict__.copy()
+        for key in ("_active_subprocess", "_active_subprocess_lock", "_cancel_event", "_throughput_lock"):
+            state[key] = None
+        return state
+
+    def __setstate__(self, state):
+        """在子进程反序列化时重建独立的线程锁与取消事件。"""
+        self.__dict__.update(state)
+        self._active_subprocess = None
+        self._active_subprocess_lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._throughput_lock = threading.Lock()
+
     def _select_vllm_endpoint(self, endpoints: list, child_index: int) -> str:
         selected_index = map_vllm_endpoint_index(
             endpoint_count=len(endpoints),

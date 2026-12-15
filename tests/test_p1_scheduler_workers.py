@@ -826,3 +826,25 @@ def test_sse_events_stream_and_prometheus_metrics(tmp_path, monkeypatch):
     assert 'tianshu_workers_total{state="busy"} 1' in text
     assert 'tianshu_workers_total{state="offline"} 1' in text
     assert "tianshu_pages_per_minute 25.5" in text
+
+
+def test_litserve_worker_instance_is_picklable_for_spawn(tmp_path):
+    import io
+    from multiprocessing.reduction import ForkingPickler
+    import pickle
+    import litserve_worker
+
+    worker = litserve_worker.MinerUWorkerAPI(
+        output_dir=str(tmp_path / "out"),
+        mineru_vllm_api_list=["http://localhost:30025/v1"],
+    )
+    # multiprocessing.Value can only be pickled inside an active spawn Popen; clear it to verify all other attrs.
+    worker._global_worker_counter = None
+    buf = io.BytesIO()
+    ForkingPickler(buf).dump(worker)
+    restored = pickle.loads(buf.getvalue())
+    assert restored._active_subprocess is None
+    assert restored._active_subprocess_lock is not None
+    assert restored._cancel_event is not None and not restored._cancel_event.is_set()
+    assert restored._throughput_lock is not None
+
