@@ -13,12 +13,19 @@ import version_info
 
 
 def test_version_file_is_the_release_source_and_matches_package_metadata():
+    import json
+
     release = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     metadata = (REPO / "pyproject.toml").read_text(encoding="utf-8")
     match = re.search(r"(?ms)^\[project\].*?^version = \"([^\"]+)\"", metadata)
+    frontend_pkg = json.loads((REPO / "frontend" / "package.json").read_text(encoding="utf-8"))
+    mcp_source = (BACKEND / "mcp_server.py").read_text(encoding="utf-8")
 
-    assert release == "2.1.0"
+    assert release == "2.2.0"
     assert match and match.group(1) == release
+    assert frontend_pkg["version"] == release
+    assert "from version_info import RELEASE_VERSION, get_version_info" in mcp_source
+    assert '"version": RELEASE_VERSION' in mcp_source
 
 
 def test_injected_build_metadata_produces_stable_build_id(monkeypatch):
@@ -64,8 +71,8 @@ def test_api_root_version_and_health_use_same_fingerprint(monkeypatch, tmp_path)
     expected = {
         "service": "mineru-tianshu",
         "api_version": "2.0.0",
-        "release_version": "2.1.0",
-        "build_id": "2.1.0+abcdef123456",
+        "release_version": "2.2.0",
+        "build_id": "2.2.0+abcdef123456",
         "git_commit": "abcdef1234567890",
         "git_dirty": False,
         "build_time": "2026-09-18T10:00:00Z",
@@ -90,7 +97,7 @@ def test_api_root_version_and_health_use_same_fingerprint(monkeypatch, tmp_path)
     assert version_payload["result_storage"] == api_server.result_runtime_status()
     assert root["build"] == expected
     assert api_server.health_check()["version"] == expected
-    assert api_server.app.version == "2.1.0"
+    assert api_server.app.version == "2.2.0"
 
 
 def test_worker_health_payload_includes_shared_version_signal():
