@@ -5,7 +5,22 @@
 name = "mineru-server"
 version = "2.1.0"
 description = "MinerU Tianshu - Enterprise AI Data Processing Platform"
-requires-python = ">=3.12"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0.0",
+    "ruff>=0.15.0",
+]
+
+# Canonical local runtime environment (Conda `mineru`)
+[tool.tianshu]
+conda-env = "mineru"
+python-bin = "/data/miniconda3/envs/mineru/bin/python"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 # ============================================================
 # Ruff - Fast Python Linter & Formatter
@@ -13,7 +28,7 @@ requires-python = ">=3.12"
 # Note: Pre-commit hooks will use these settings by default
 # ============================================================
 [tool.ruff]
-target-version = "py312"
+target-version = "py310"
 line-length = 120
 
 # Exclude directories

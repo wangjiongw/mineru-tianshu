@@ -86,29 +86,36 @@ main() {
         log_info "Running model download script..."
         echo ""
 
-        # 检查 Python 和依赖
-        if ! command -v python3 &> /dev/null; then
+        # 检查 Python 和依赖（默认优先使用 Conda mineru 环境）
+        DEFAULT_CONDA_PYTHON="/data/miniconda3/envs/mineru/bin/python"
+        if [ -n "${PYTHON_BIN:-}" ]; then
+            :
+        elif [ -x "$DEFAULT_CONDA_PYTHON" ]; then
+            PYTHON_BIN="$DEFAULT_CONDA_PYTHON"
+        elif command -v python3 &> /dev/null; then
+            PYTHON_BIN="$(command -v python3)"
+        else
             log_error "Python 3 is not installed!"
             exit 1
         fi
 
         # 安装必要的依赖（如果缺失）
-        python3 -m pip install --quiet huggingface-hub modelscope loguru 2>/dev/null || true
+        "$PYTHON_BIN" -m pip install --quiet huggingface-hub modelscope loguru 2>/dev/null || true
 
         # 执行下载
-        python3 backend/download_models.py --output "$MODELS_DIR"
+        "$PYTHON_BIN" backend/download_models.py --output "$MODELS_DIR"
 
         if [ $? -eq 0 ]; then
             log_success "Models downloaded successfully"
         else
             log_error "Model download failed!"
-            log_info "Please run manually: python3 backend/download_models.py --output $MODELS_DIR"
+            log_info "Please run manually: $PYTHON_BIN backend/download_models.py --output $MODELS_DIR"
             exit 1
         fi
     else
         log_success "Models directory found: $MODELS_DIR"
         log_info "Skipping model download (already exists)"
-        log_info "Use --force to re-download: python3 backend/download_models.py --output $MODELS_DIR --force"
+        log_info "Use --force to re-download: ${PYTHON_BIN:-/data/miniconda3/envs/mineru/bin/python} backend/download_models.py --output $MODELS_DIR --force"
     fi
     echo ""
 

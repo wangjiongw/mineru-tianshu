@@ -27,7 +27,7 @@ DEFAULT_VLLM_MODEL_PATH = (
 )
 DEFAULT_PYTHON_BIN = "/data/miniconda3/envs/mineru/bin/python"
 DEFAULT_STORAGE_TOOLS = "/share/wangjiong/databases/mineru_database/catalog_tools"
-DEFAULT_STORAGE_PYTHON = "/data/miniconda3/bin/python"
+DEFAULT_STORAGE_PYTHON = DEFAULT_PYTHON_BIN
 DEFAULT_MODELSCOPE_CACHE = "/share/wangjiong/model_zoo/modelscope"
 
 _VALID_INDEX_RE = re.compile(r"^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$")
@@ -534,7 +534,7 @@ class TianshuConfig:
             sqlite_queue_fallback=_parse_bool(merged.get("SQLITE_QUEUE_FALLBACK"), False),
             redis_task_timeout=_parse_int(merged.get("REDIS_TASK_TIMEOUT"), 3600),
             mineru_storage_tools=_get("MINERU_STORAGE_TOOLS", DEFAULT_STORAGE_TOOLS),
-            mineru_storage_python=_get("MINERU_STORAGE_PYTHON", DEFAULT_STORAGE_PYTHON),
+            mineru_storage_python=_get("MINERU_STORAGE_PYTHON", _get("PYTHON_BIN", DEFAULT_STORAGE_PYTHON)),
             mineru_storage_dir=_get("MINERU_STORAGE_DIR", f"{instance_data_dir}/storage"),
             mineru_storage_config=_get("MINERU_STORAGE_CONFIG", f"{runtime_config_dir}/storage.json"),
             mineru_pdf_ledger=_get("MINERU_PDF_LEDGER", ""),

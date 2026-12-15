@@ -4,10 +4,14 @@
 # 使用方式: make [命令]
 # 例如: make setup, make start, make logs
 
-.PHONY: help setup build start stop restart status logs clean dev test
+.PHONY: help setup build start stop restart status logs clean dev test lint tianshu-status tianshu-config
 
 # 默认目标
 .DEFAULT_GOAL := help
+
+# 本地默认 Python 环境（绑定到 Conda mineru）
+PYTHON_BIN ?= /data/miniconda3/envs/mineru/bin/python
+RUFF_BIN ?= /data/miniconda3/envs/mineru/bin/ruff
 
 # 检测操作系统
 ifeq ($(OS),Windows_NT)
@@ -52,6 +56,7 @@ help: ## 显示帮助信息
 	@echo ""
 	@echo "系统信息:"
 	@echo "  操作系统: $(DETECTED_OS)"
+	@echo "  默认 Python: $(PYTHON_BIN)"
 	@echo "  Docker Compose: $(COMPOSE_CMD)"
 	@echo "  Redis 队列: $(REDIS_STATUS)"
 	@echo ""
@@ -184,6 +189,21 @@ shell-worker: ## 进入 Worker 容器
 
 shell-frontend: ## 进入前端容器
 	@$(COMPOSE_CMD) exec frontend sh
+
+# ============================================================================
+# 本地 Conda mineru 测试与运维快捷命令
+# ============================================================================
+test: ## 使用 Conda mineru Python 运行全部 pytest 测试
+	@$(PYTHON_BIN) -m pytest tests/
+
+lint: ## 使用 Conda mineru Ruff 检查后端与测试代码
+	@$(RUFF_BIN) check backend/ tests/
+
+tianshu-status: ## 查看本机 tianshu.sh 服务状态（strict 模式）
+	@PYTHON_BIN=$(PYTHON_BIN) bash scripts/tianshu.sh status --strict
+
+tianshu-config: ## 校验本机 tianshu.sh 配置
+	@PYTHON_BIN=$(PYTHON_BIN) bash scripts/tianshu.sh config validate
 
 # ============================================================================
 # 测试和调试

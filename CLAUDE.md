@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 MinerU Tianshu (天枢) is an enterprise-level AI data preprocessing platform that converts unstructured data into structured formats for AI applications. It supports documents, images, audio, video, and bioinformatics formats.
 
 **Tech Stack:**
-- Backend: FastAPI + Python 3.12+ + SQLite + Redis (optional)
+- Backend: FastAPI + Python 3.10+ (default Conda env `mineru`: `/data/miniconda3/envs/mineru/bin/python`) + SQLite + Redis (optional)
 - Frontend: Vue 3 + TypeScript + Vite + TailwindCSS + Pinia
 - GPU/NPU Processing: LitServe for load balancing, PyTorch, PaddlePaddle
 - Inference: **vLLM** serving the MinerU2.5-2B model (workers call it over HTTP)
@@ -94,10 +94,11 @@ bash scripts/log_manager.sh list|view|tail|archive|clean|rotate   # Unified log 
 ```
 
 ### Linting & formatting
-Python uses **Ruff** (`pyproject.toml`, target py312, line-length 120, `select=["E","F"]`, `ignore=["E402","E501"]`):
+Python uses **Ruff** (`pyproject.toml`, target `py310`, line-length 120, `select=["E","F"]`, `ignore=["E402","E501"]`), bound to the Conda `mineru` environment (`/data/miniconda3/envs/mineru/bin/python`):
 ```bash
-ruff check backend/      # Lint (--fix to auto-fix)
-ruff format backend/     # Format
+make lint                                                  # /data/miniconda3/envs/mineru/bin/ruff check backend/ tests/
+make test                                                  # /data/miniconda3/envs/mineru/bin/python -m pytest tests/
+/data/miniconda3/envs/mineru/bin/ruff format backend/      # Format
 ```
 Frontend type-check is bundled into the build:
 ```bash

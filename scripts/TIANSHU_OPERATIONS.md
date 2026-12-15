@@ -2,6 +2,8 @@
 
 同一部署始终使用同一个账户执行所有生命周期命令。本机使用 `wangjiong`；root 也可以，但不能混用两个账户管理同一实例。系统 Python/CANN 可以保持 root 所有，只需当前账户可读可执行；日志、数据库、输出及缓存必须可写。vLLM 与 Worker 使用不同 Python 环境不影响账户统一。
 
+**默认 Python 环境约定**：本项目所有服务端、控制面、批处理脚本、存储生命周期服务及测试工具统一默认绑定到 Conda 环境 `mineru`（`PYTHON_BIN=/data/miniconda3/envs/mineru/bin/python`，Python 3.10.19），`MINERU_STORAGE_PYTHON` 默认跟随 `PYTHON_BIN`。仅 vLLM 推理服务保留在独立的 `/usr/local/python*/bin/vllm` 环境中。依赖声明维护在 `backend/requirements.txt` 与 `pyproject.toml`，可直接使用 `make test` / `make lint` 通过该环境执行测试与静态检查。
+
 后台进程通过 `nohup setsid` 脱离启动会话；启动命令退出后仍保持运行。需要系统提供 `setsid`（util-linux）。Redis 使用自己的守护化机制，实例归属通过账户、端口及 Redis 的 PID 文件配置验证。
 
 默认模型使用 NPU 0–3，每卡一个 vLLM（TP=1）和一个 Worker。Worker 的 LitServe accelerator 保持 `cpu`，模型推理经 HTTP 调用对应 NPU 上的 vLLM。4–7 卡已有服务不参与本部署。

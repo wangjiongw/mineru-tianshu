@@ -1,62 +1,69 @@
 # ============================================================================
-# MinerU-Server Backend Requirements (Final Production Version)
+# MinerU-Server Backend Requirements
+# Target Environment: Conda env `mineru` (/data/miniconda3/envs/mineru, Python 3.10)
+# Note: MinerU 3.4.x itself is installed separately (editable/source) in Conda `mineru`.
 # ============================================================================
 
 # 1. 基础科学计算与底层支撑
 numpy==1.26.4
 pandas>=1.3.0
+pyarrow>=20.0.0
 opencv-python-headless>=4.11.0.86
 shapely>=2.0.0
 pyclipper>=1.3.0
-# [关键修复] 日志提示 paddlex 3.4.1 强依赖 PyYAML 6.0.2
+# [关键修复] paddlex / 配置解析依赖 PyYAML 6.0.2
 PyYAML==6.0.2
-psutil
-py-cpuinfo
+psutil>=7.0.0
+py-cpuinfo>=9.0.0
 seaborn>=0.11.0
 thop>=0.1.1
-# [新增] 修复 FASTA 格式解析报错
+# FASTA 格式解析支撑
 biopython>=1.80
 
-# 2. MinerU 2.7.6 & 1.2B VLM 必需依赖
-# [关键修复] 补全日志缺失的 botocore, reportlab, pdfminer
+# 2. MinerU & VLM 解析核心依赖
 boto3>=1.34.0
 botocore>=1.34.0
 pypdf>=5.1.0
 json-repair>=0.46.2
-# [关键修复] 日志提示 mineru 2.7.6 强依赖 fast-langdetect < 0.3.0
 fast-langdetect>=0.2.3,<0.3.0
 magika>=0.6.2
 pdftext>=0.6.3
 beautifulsoup4>=4.14.0
 scikit-image>=0.25.0
 albumentations>=1.4.11
-reportlab
+reportlab>=4.0.0
 pdfminer.six>=20251230
 mineru-vl-utils>=0.1.19.1
 qwen-vl-utils<1,>=0.0.14
 
-# 3. Web 服务与 API 架构
-fastapi==0.115.6
+# 3. Web 服务、静态前端反代与 Worker 架构
+fastapi>=0.123.0
+starlette>=0.50.0
 uvicorn[standard]==0.34.0
+httpx>=0.28.0
 python-multipart>=0.0.20
 litserve==0.2.16
 aiohttp==3.11.11
 
-# 4. 存储、工具库与系统交互
+# 4. 存储、办公格式解析、控制面与系统交互
 click>=8.1.7
 requests>=2.32.5
 loguru>=0.7.3
 python-dotenv>=1.0.1
+tomli>=2.0.0; python_version < "3.11"
 minio>=7.2.0
 redis>=5.0.0
 markitdown>=0.1.4
+openpyxl>=3.1.0
+python-docx>=1.1.0
+pypptx-with-oxml>=1.0.0
 attrdict>=2.0.1
-prettytable
-ujson
-chardet
-ruamel.yaml
+prettytable>=3.0.0
+ujson>=5.0.0
+chardet>=5.0.0
+ruamel.yaml>=0.18.0
 aistudio-sdk>=0.3.5
-# [新增] 用于 Worker 控制 vLLM 容器启停
+# 用于 Worker 控制 vLLM 容器启停（可选）
 docker>=7.0.0
 
 # 5. 模型管理与 OpenAI 兼容
@@ -65,16 +72,19 @@ huggingface-hub>=0.28.0,<1.0.0
 openai>=1.50.0
 
 # 6. 安全、认证与协议
-pyjwt>=2.10.0
-pydantic==2.10.5
-pydantic-core==2.27.2
+PyJWT>=2.10.0
+bcrypt>=4.0.0
+authlib>=1.3.0
+pydantic>=2.12.0
+pydantic-core>=2.41.0
+pydantic-settings>=2.10.0
 email-validator>=2.2.0
 mcp==1.1.2
 sse-starlette==2.2.1
 jsonschema>=4.23.0
 jsonschema-specifications>=2024.10.0
 
-# 7. Python 兼容性与格式处理
+# 7. Python 兼容性与文档/图像格式处理
 setuptools>=75.0.0
 packaging>=24.0
 typing-extensions>=4.12.0

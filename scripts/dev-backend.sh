@@ -23,27 +23,34 @@ echo "${BLUE}📂 项目目录:${NC} $PROJECT_ROOT"
 echo "${BLUE}📂 后端目录:${NC} $BACKEND_DIR"
 echo ""
 
-# 检查 Python
-if ! command -v python3 &> /dev/null; then
-    echo "❌ Python 3 未安装，请先安装 Python 3.8+"
+# 默认使用 Conda mineru 环境下的 Python，可通过 PYTHON_BIN 覆盖
+DEFAULT_CONDA_PYTHON="/data/miniconda3/envs/mineru/bin/python"
+if [ -n "${PYTHON_BIN:-}" ]; then
+    :
+elif [ -x "$DEFAULT_CONDA_PYTHON" ]; then
+    PYTHON_BIN="$DEFAULT_CONDA_PYTHON"
+elif command -v python3 &> /dev/null; then
+    PYTHON_BIN="$(command -v python3)"
+else
+    echo "❌ 未找到可用的 Python（默认期望: $DEFAULT_CONDA_PYTHON）"
     exit 1
 fi
 
-PYTHON_VERSION=$(python3 --version | awk '{print $2}')
-echo "${GREEN}✅ Python 版本:${NC} $PYTHON_VERSION"
+if [ ! -x "$PYTHON_BIN" ]; then
+    echo "❌ PYTHON_BIN 不可执行: $PYTHON_BIN"
+    exit 1
+fi
 
-# 检查是否在虚拟环境中
-if [[ "$VIRTUAL_ENV" == "" ]]; then
+PYTHON_VERSION=$("$PYTHON_BIN" --version | awk '{print $2}')
+echo "${GREEN}✅ Python 解释器:${NC} $PYTHON_BIN ($PYTHON_VERSION)"
+
+# 提示推荐环境（非 Conda mineru 且未激活虚拟环境时仅提示，不强制阻塞）
+if [[ "$PYTHON_BIN" != *"/envs/mineru/"* && -z "${VIRTUAL_ENV:-}" && -z "${CONDA_DEFAULT_ENV:-}" ]]; then
     echo ""
-    echo "${YELLOW}⚠️  建议使用虚拟环境${NC}"
-    echo "创建虚拟环境:"
-    echo "  python3 -m venv venv"
-    echo "  source venv/bin/activate"
+    echo "${YELLOW}⚠️  当前未使用 Conda mineru 环境（推荐使用 $DEFAULT_CONDA_PYTHON）${NC}"
+    echo "激活方式:"
+    echo "  conda activate mineru"
     echo ""
-    read -p "是否继续? (y/N): " confirm
-    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        exit 0
-    fi
 fi
 
 # 设置环境变量
@@ -65,16 +72,16 @@ echo "${GREEN}✅ 数据目录已创建${NC}"
 # 初始化测试用户
 echo ""
 echo "${BLUE}🔑 初始化测试用户...${NC}"
-python3 scripts/init_dev_user.py
+"$PYTHON_BIN" scripts/init_dev_user.py
 
 # 检查依赖
 echo ""
 echo "${BLUE}📦 检查依赖...${NC}"
 cd "$BACKEND_DIR"
 
-if ! python3 -c "import fastapi" 2>/dev/null; then
-    echo "${YELLOW}⚠️  依赖未安装，正在安装...${NC}"
-    pip install -r requirements.txt
+if ! "$PYTHON_BIN" -c "import fastapi" 2>/dev/null; then
+    echo "${YELLOW}⚠️  依赖未安装，正在使用 $PYTHON_BIN 安装...${NC}"
+    "$PYTHON_BIN" -m pip install -r requirements.txt
 fi
 
 echo "${GREEN}✅ 依赖检查完成${NC}"
@@ -93,4 +100,4 @@ echo "${BLUE}按 Ctrl+C 停止服务${NC}"
 echo ""
 
 # 启动服务
-python3 api_server.py
+exec "$PYTHON_BIN" api_server.py

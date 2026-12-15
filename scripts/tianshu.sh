@@ -95,8 +95,9 @@ COMPUTE_SUPERVISOR_HEALTH_FAILURE_THRESHOLD="${COMPUTE_SUPERVISOR_HEALTH_FAILURE
 COMPUTE_SUPERVISOR_HEARTBEAT_SECONDS="${COMPUTE_SUPERVISOR_HEARTBEAT_SECONDS:-300}"
 # VLLM_BIN 显式配置优先；启动时发现当前镜像中唯一的 /usr/local/python*/bin/vllm。
 VLLM_BIN="${VLLM_BIN:-}"
-# Worker / API / MCP 用的 Python:锁定到 conda mineru 环境(magic_pdf、paddleocr 等 mineru
-# pipeline 依赖只装在这里)。与 VLLM_BIN 互补 —— 两套 Python 环境各司其职,均不依赖当前 shell 的 PATH。
+# Worker / API / MCP / Storage 用的 Python: 统一锁定到 conda mineru 环境
+# (MinerU 3.4.x、FastAPI、LitServe、pyarrow 等全部依赖均安装在此环境)。
+# 与 VLLM_BIN 互补 —— 两套 Python 环境各司其职,均不依赖当前 shell 的 PATH。
 PYTHON_BIN="${PYTHON_BIN:-/data/miniconda3/envs/mineru/bin/python}"
 
 # Worker 配置
@@ -145,7 +146,7 @@ LOG_DIR="${LOG_DIR:-${INSTANCE_DATA_DIR}/mineru_logs}"
 export INSTANCE_DATA_DIR DATABASE_PATH OUTPUT_PATH UPLOAD_PATH LOG_DIR
 RUNTIME_CONFIG_DIR="${RUNTIME_CONFIG_DIR:-${INSTANCE_DATA_DIR}/runtime_config}"
 MINERU_STORAGE_TOOLS="${MINERU_STORAGE_TOOLS:-/share/wangjiong/databases/mineru_database/catalog_tools}"
-MINERU_STORAGE_PYTHON="${MINERU_STORAGE_PYTHON:-/data/miniconda3/bin/python}"
+MINERU_STORAGE_PYTHON="${MINERU_STORAGE_PYTHON:-${PYTHON_BIN}}"
 MINERU_STORAGE_DIR="${MINERU_STORAGE_DIR:-${INSTANCE_DATA_DIR}/storage}"
 MINERU_STORAGE_CONFIG="${MINERU_STORAGE_CONFIG:-${RUNTIME_CONFIG_DIR}/storage.json}"
 STORAGE_REMOTE_PREFIX="${STORAGE_REMOTE_PREFIX:-}"
@@ -2711,9 +2712,18 @@ sys.path.insert(0,sys.argv[1])
 from result_lifecycle import initialize
 initialize(sys.argv[2]).close()
 INIT
-    nohup setsid "$MINERU_STORAGE_PYTHON" -u "$MINERU_STORAGE_TOOLS/storage_service.py" \
-        --root "$MINERU_STORAGE_DIR" --ledger "$MINERU_PDF_LEDGER" --config "$MINERU_STORAGE_CONFIG" \
-        --instance "$INSTANCE_ID" >> "$MINERU_STORAGE_DIR/service.log" 2>&1 < /dev/null &
+    local storage_py_lib=""
+    storage_py_lib="$(cd "$(dirname "$MINERU_STORAGE_PYTHON")/.." 2>/dev/null && pwd)/lib"
+    if [ -d "$storage_py_lib" ]; then
+        LD_LIBRARY_PATH="${storage_py_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        nohup setsid "$MINERU_STORAGE_PYTHON" -u "$MINERU_STORAGE_TOOLS/storage_service.py" \
+            --root "$MINERU_STORAGE_DIR" --ledger "$MINERU_PDF_LEDGER" --config "$MINERU_STORAGE_CONFIG" \
+            --instance "$INSTANCE_ID" >> "$MINERU_STORAGE_DIR/service.log" 2>&1 < /dev/null &
+    else
+        nohup setsid "$MINERU_STORAGE_PYTHON" -u "$MINERU_STORAGE_TOOLS/storage_service.py" \
+            --root "$MINERU_STORAGE_DIR" --ledger "$MINERU_PDF_LEDGER" --config "$MINERU_STORAGE_CONFIG" \
+            --instance "$INSTANCE_ID" >> "$MINERU_STORAGE_DIR/service.log" 2>&1 < /dev/null &
+    fi
     echo "$!" > "$MINERU_STORAGE_DIR/service.pid"
     sleep 2
     storage_running || { log_error "Storage 启动失败，查看 service.log"; return 1; }
