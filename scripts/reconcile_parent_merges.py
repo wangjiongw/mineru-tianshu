@@ -49,6 +49,11 @@ def build_parser():
     parser.add_argument("--task-id")
     parser.add_argument("--force", action="store_true", help="allow claiming currently merging parents")
     parser.add_argument(
+        "--reset-blocked",
+        action="store_true",
+        help="reset merge_attempts and recover blocked parents whose children all completed and pass prevalidation",
+    )
+    parser.add_argument(
         "--rebuild-completed",
         action="store_true",
         help="rebuild artifacts for completed split parents without changing task status",
@@ -160,6 +165,13 @@ def run_completed_rebuild(args, db):
     return report
 
 
+def _truncate_error(message, limit=300):
+    if not message:
+        return message
+    text = str(message)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def run_once(args, owner):
     db = TaskDB(args.db_path, initialize=args.apply, read_only=not args.apply)
     if args.rebuild_completed:
@@ -172,11 +184,25 @@ def run_once(args, owner):
         force=args.force,
     )
     report = {"summary": {"finalizable": 0, "remergeable": 0, "blocked": 0}, "tasks": [], "applied": args.apply}
+    reset_blocked = bool(getattr(args, "reset_blocked", False))
 
     for item in candidates:
         classification = item["classification"]
         blocked_reasons = []
-        if classification in {"finalizable", "remergeable"}:
+        reset_eligible = False
+        if (
+            reset_blocked
+            and classification == "blocked"
+            and not item.get("child_failed")
+            and int(item.get("real_child_completed") or 0) >= int(item.get("child_count") or 0)
+            and int(item.get("child_count") or 0) > 0
+        ):
+            parent = db.get_task_with_children(item["task_id"])
+            _completed_children, blocked_reasons = validate_parent_merge_inputs(parent or {})
+            if not blocked_reasons:
+                classification = "remergeable"
+                reset_eligible = True
+        elif classification in {"finalizable", "remergeable"}:
             parent = db.get_task_with_children(item["task_id"])
             _completed_children, blocked_reasons = validate_parent_merge_inputs(parent or {})
             if blocked_reasons:
@@ -188,11 +214,13 @@ def run_once(args, owner):
             "child_count": item["child_count"],
             "real_child_completed": item["real_child_completed"],
             "merge_attempts": item.get("merge_attempts") or 0,
-            "merge_error": item.get("merge_error"),
+            "merge_error": _truncate_error(item.get("merge_error")),
         }
+        if reset_eligible:
+            entry["reset_blocked"] = True
         if blocked_reasons:
             entry["blocked_reasons"] = blocked_reasons
-            if args.apply:
+            if args.apply and not reset_blocked:
                 claimed = db.claim_parent_merge(
                     item["task_id"],
                     owner,
@@ -202,11 +230,13 @@ def run_once(args, owner):
                 )
                 entry["claimed"] = claimed
                 if claimed:
-                    message = "Blocked parent merge prevalidation: " + "; ".join(blocked_reasons)
+                    message = _truncate_error("Blocked parent merge prevalidation: " + "; ".join(blocked_reasons), 500)
                     db.block_parent_merge(item["task_id"], owner, message, max_attempts=args.max_attempts)
                     entry["blocked"] = True
-                    entry["merge_error"] = message
+                    entry["merge_error"] = _truncate_error(message)
         if not blocked_reasons and args.apply and classification in {"finalizable", "remergeable"}:
+            if reset_eligible:
+                entry["reset_applied"] = db.reset_blocked_parent_merge(item["task_id"])
             claimed = db.claim_parent_merge(
                 item["task_id"],
                 owner,
@@ -227,7 +257,7 @@ def run_once(args, owner):
                     entry["merged"] = True
                     entry["result_path"] = str(out)
                 except Exception as exc:
-                    message = f"{type(exc).__name__}: {exc}"
+                    message = _truncate_error(f"{type(exc).__name__}: {exc}", 500)
                     entry["merged"] = False
                     entry["error"] = message
                     refreshed = db.get_task(item["task_id"]) or {}
@@ -312,14 +342,38 @@ def main(argv=None):
     if args.reparse_missing_children and (not args.rebuild_completed or not args.apply):
         parser.error("--reparse-missing-children requires --rebuild-completed --apply")
     owner = f"reconcile-parent-merges:{os.getpid()}"
+    last_watch_signature = None
+    suppressed_cycles = 0
     while True:
         report = run_once(args, owner)
         if args.apply and not args.rebuild_completed and not args.disable_child_cleanup:
             db = TaskDB(args.db_path)
             cleaned = cleanup_expired_child_artifacts(db, args.output_dir, args.child_retention_hours)
             report["cleaned_child_artifacts"] = cleaned
-        emit(report, args.report_json)
-        if not args.watch:
+        if args.watch:
+            has_activity = bool(report.get("cleaned_child_artifacts")) or any(
+                item.get("merged") or item.get("claimed") or item.get("error") for item in report.get("tasks", [])
+            )
+            signature = json.dumps(
+                {
+                    "summary": report.get("summary"),
+                    "tasks": [
+                        (t.get("task_id"), t.get("status"), t.get("classification"), t.get("merge_attempts"))
+                        for t in report.get("tasks", [])
+                    ],
+                },
+                sort_keys=True,
+            )
+            if not has_activity and signature == last_watch_signature and suppressed_cycles < 20:
+                suppressed_cycles += 1
+            else:
+                if suppressed_cycles > 0:
+                    report["suppressed_identical_cycles"] = suppressed_cycles
+                emit(report, args.report_json)
+                last_watch_signature = signature
+                suppressed_cycles = 0
+        else:
+            emit(report, args.report_json)
             return 0
         time.sleep(max(args.interval_seconds, 0.1))
 

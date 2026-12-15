@@ -573,16 +573,23 @@ def _api_markdown(local_markdown: str, parent_out: Path, output_dir: str) -> str
     return re.sub(r'<img([^>]*?)src=["\'](images/[^"\']+)["\']([^>]*)>', replace_html, content)
 
 
+def _is_bare_images_dir_ref(value: str) -> bool:
+    """Return True for directory-only image placeholders such as 'images/'."""
+    normalized = urlsplit(value.strip()).path.strip()
+    return normalized in {"images", "images/", "/images", "/images/"} or normalized.endswith("/images/")
+
+
 def _validate_local_image_references(markdown: str, json_values: list, image_dir: Path) -> None:
     references = []
     invalid = []
 
     def validate(value: str):
-        if value.startswith("data:"):
+        if value.startswith("data:") or _is_bare_images_dir_ref(value):
             return
         path = urlsplit(value).path
         if not path.startswith("images/"):
-            invalid.append(value)
+            snippet = value if len(value) <= 200 else value[:197] + "..."
+            invalid.append(snippet)
         else:
             references.append(path)
 

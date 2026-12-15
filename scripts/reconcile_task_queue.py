@@ -104,7 +104,9 @@ def iter_pending(conn: sqlite3.Connection, after_task_id: str, batch_size: int) 
         """
         SELECT task_id, priority, file_name, backend
         FROM tasks
-        WHERE status = 'pending' AND task_id > ?
+        WHERE status = 'pending'
+          AND NOT (is_parent = 1 AND COALESCE(child_count, 0) > 0)
+          AND task_id > ?
         ORDER BY task_id
         LIMIT ?
         """,
@@ -141,7 +143,7 @@ def select_statuses(conn: sqlite3.Connection, task_ids: list[str]) -> dict[str, 
     return {
         row["task_id"]: row
         for row in conn.execute(
-            f"SELECT task_id, status, priority, file_name, backend FROM tasks WHERE task_id IN ({placeholders})",
+            f"SELECT task_id, status, priority, file_name, backend, is_parent, child_count FROM tasks WHERE task_id IN ({placeholders})",
             tuple(task_ids),
         ).fetchall()
     }
@@ -177,10 +179,9 @@ def fetch_active_candidates(conn: sqlite3.Connection, batch_size: int, active_st
         """
         SELECT COUNT(*) AS count
         FROM tasks
-        WHERE status = 'processing'
+        WHERE status IN ('processing', 'merging')
           AND is_parent = 1
-          AND child_count > 0
-          AND child_completed < child_count
+          AND COALESCE(child_count, 0) > 0
           AND started_at < datetime('now', '-' || ? || ' seconds')
         """,
         (active_stale_seconds,),
@@ -193,9 +194,7 @@ def fetch_active_candidates(conn: sqlite3.Connection, batch_size: int, active_st
           AND started_at < datetime('now', '-' || ? || ' seconds')
           AND NOT (
             is_parent = 1
-            AND status = 'processing'
-            AND child_count > 0
-            AND child_completed < child_count
+            AND COALESCE(child_count, 0) > 0
           )
         ORDER BY started_at ASC, task_id
         LIMIT ?
@@ -330,12 +329,18 @@ def reconcile(
                 statuses = select_statuses(conn, queued_batch)
                 for task_id in queued_batch:
                     row = statuses.get(task_id)
-                    if row and row["status"] == "pending":
+                    is_split_parent = bool(row and row["is_parent"] and int(row["child_count"] or 0) > 0)
+                    if row and row["status"] == "pending" and not is_split_parent:
                         continue
                     if apply:
                         redis_queue.client.zrem(redis_queue.config.queue_key, task_id)
                     report.stale_queued_removed += 1
-                    report.add_action("remove_stale_queued", task_id, apply, "Redis queued task is not SQLite pending")
+                    reason = (
+                        "Redis queued task is an already-split parent managed by parent-merge reconciler"
+                        if is_split_parent
+                        else "Redis queued task is not SQLite pending"
+                    )
+                    report.add_action("remove_stale_queued", task_id, apply, reason)
 
         for processing_batch in iter_hscan_batches(redis_queue.client, redis_queue.config.processing_key, batch_size):
             report.scanned_processing += len(processing_batch)
@@ -349,6 +354,18 @@ def reconcile(
                 if row and row["status"] in ("processing", "merging"):
                     continue
                 if row and row["status"] == "pending":
+                    is_split_parent = bool(row["is_parent"] and int(row["child_count"] or 0) > 0)
+                    if is_split_parent:
+                        if apply:
+                            redis_queue.client.hdel(redis_queue.config.processing_key, task_id)
+                        report.stale_processing_removed += 1
+                        report.add_action(
+                            "remove_stale_processing",
+                            task_id,
+                            apply,
+                            "Redis processing task is an already-split parent; remove processing entry without re-enqueue",
+                        )
+                        continue
                     if apply:
                         redis_queue.client.hdel(redis_queue.config.processing_key, task_id)
                         redis_ok = redis_queue.enqueue(

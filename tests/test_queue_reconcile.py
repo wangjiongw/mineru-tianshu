@@ -522,3 +522,33 @@ def test_reconcile_sqlite_reset_failure_raises_and_leaves_claim_pause(tmp_path):
     assert task_id not in queue.client.hashes.get(queue.config.processing_key, {})
     assert task_id not in queue.client.zsets.get(queue.config.queue_key, {})
     assert queue.is_claim_maintenance()
+
+
+def test_reconcile_never_enqueues_or_resets_split_parents_and_cleans_stale_redis_entry(tmp_path):
+    db = TaskDB(tmp_path / "tasks.db")
+    p_pending = db.create_task("parent_pending.pdf", "/tmp/p1.pdf")["task_id"]
+    p_merging = db.create_task("parent_merging.pdf", "/tmp/p2.pdf")["task_id"]
+    normal_pending = db.create_task("normal.pdf", "/tmp/n.pdf")["task_id"]
+
+    with db.get_cursor() as cursor:
+        cursor.execute(
+            "UPDATE tasks SET is_parent=1, child_count=2, child_completed=2, status='pending', started_at=datetime('now','-3 hours') WHERE task_id=?",
+            (p_pending,),
+        )
+        cursor.execute(
+            "UPDATE tasks SET is_parent=1, child_count=2, child_completed=2, status='merging', started_at=datetime('now','-3 hours') WHERE task_id=?",
+            (p_merging,),
+        )
+
+    queue = FakeRedisQueue()
+    # Pretend p_pending was erroneously queued in Redis earlier
+    queue.enqueue(p_pending, priority=0, task_data={"file_name": "parent_pending.pdf", "backend": "pipeline"})
+
+    report = reconcile(db.db_path, queue, apply=True, active_stale_seconds=3600)
+
+    assert normal_pending in queue.client.zsets.get(queue.config.queue_key, {})
+    assert p_pending not in queue.client.zsets.get(queue.config.queue_key, {})
+    assert p_merging not in queue.client.zsets.get(queue.config.queue_key, {})
+    assert db.get_task(p_merging)["status"] == "merging"
+    assert report.parent_waiting_protected == 1
+    assert report.stale_queued_removed == 1

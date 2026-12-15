@@ -1564,3 +1564,80 @@ def test_full_merge_still_requires_model_and_partial_model_is_rejected(tmp_path)
     (Path(children[1]["result_path"]) / "mineru_model.json").unlink()
     parent["options"] = {**json.loads(parent["options"] or "{}"), "preserve_all_artifacts": True}
     assert any("no mineru-model" in error for error in validate_parent_merge_inputs(parent)[1])
+
+
+def test_merge_ignores_bare_images_dir_and_handles_html_table_images(tmp_path):
+    import pytest
+    from parent_merge import ParentMergeInputError, _validate_local_image_references
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "a.jpg").write_bytes(b"fake-jpg")
+
+    md = '![empty](images/)\n<table><tr><td><img src="images/a.jpg"/></td><td><img src="images/"/></td></tr></table>'
+    json_values = [{"type": "table", "table_body": '<table><tr><td><img src="images/a.jpg"/></td></tr></table>'}]
+    _validate_local_image_references(md, json_values, img_dir)
+
+    huge_bad = "http://example.com/" + ("x" * 500) + ".jpg"
+    with pytest.raises(ParentMergeInputError) as exc_info:
+        _validate_local_image_references(f"![]({huge_bad})", [], img_dir)
+    assert len(str(exc_info.value)) < 350
+
+
+def test_on_child_task_failed_propagates_for_pending_and_merging_and_cancels_siblings(tmp_path):
+    db = TaskDB(str(tmp_path / "tasks.db"))
+    for parent_status in ("processing", "pending", "merging"):
+        parent_id = db.create_task(f"doc_{parent_status}.pdf", str(tmp_path / f"doc_{parent_status}.pdf"))["task_id"]
+        chunks = [
+            {"index": 0, "start_page": 1, "end_page": 50, "page_count": 50, "file_name": "c1.pdf", "path": str(tmp_path / "c1.pdf")},
+            {"index": 1, "start_page": 51, "end_page": 100, "page_count": 50, "file_name": "c2.pdf", "path": str(tmp_path / "c2.pdf")},
+            {"index": 2, "start_page": 101, "end_page": 120, "page_count": 20, "file_name": "c3.pdf", "path": str(tmp_path / "c3.pdf")},
+        ]
+        child_ids = db.create_split_children_atomic(
+            parent_id, chunks, backend="hybrid-auto-engine", parent_options={}
+        )
+        with db.get_cursor() as cursor:
+            cursor.execute("UPDATE tasks SET status = ? WHERE task_id = ?", (parent_status, parent_id))
+            cursor.execute("UPDATE tasks SET status = 'completed' WHERE task_id = ?", (child_ids[0],))
+            cursor.execute("UPDATE tasks SET status = 'failed' WHERE task_id = ?", (child_ids[1],))
+
+        db.on_child_task_failed(child_ids[1], "RuntimeError: NPU out of memory")
+
+        parent_row = db.get_task(parent_id)
+        assert parent_row["status"] == "failed"
+        assert "NPU out of memory" in parent_row["error_message"]
+        assert db.get_task(child_ids[0])["status"] == "completed"
+        assert db.get_task(child_ids[2])["status"] == "cancelled"
+
+
+def test_reconcile_reset_blocked_recovers_valid_blocked_parent(tmp_path):
+    import reconcile_parent_merges as rpm
+
+    db, parent_id, _ = _make_parent_with_children(tmp_path)
+    # Simulate an old blocked parent stuck in pending with merge_attempts=3
+    with db.get_cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE tasks
+            SET status = 'pending',
+                merge_attempts = 3,
+                merge_error = 'ParentMergeInputError: old transient bug'
+            WHERE task_id = ?
+            """,
+            (parent_id,),
+        )
+
+    args_dry = rpm.build_parser().parse_args(
+        ["--db-path", str(db.db_path), "--output-dir", str(tmp_path / "out"), "--reset-blocked"]
+    )
+    dry_report = rpm.run_once(args_dry, "test-owner")
+    assert dry_report["summary"]["remergeable"] == 1
+    assert dry_report["tasks"][0]["reset_blocked"] is True
+    assert db.get_task(parent_id)["status"] == "pending"
+
+    args_apply = rpm.build_parser().parse_args(
+        ["--db-path", str(db.db_path), "--output-dir", str(tmp_path / "out"), "--reset-blocked", "--apply"]
+    )
+    apply_report = rpm.run_once(args_apply, "test-owner")
+    assert apply_report["tasks"][0]["merged"] is True
+    assert db.get_task(parent_id)["status"] == "completed"

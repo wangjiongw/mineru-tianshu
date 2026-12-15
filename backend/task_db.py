@@ -763,8 +763,10 @@ class TaskDB:
                     else:
                         # 队列中没有待处理任务，返回 None
                         if attempt == 0:
-                            # 检查是否有 pending 任务（用于诊断）
-                            cursor.execute("SELECT COUNT(*) as count FROM tasks WHERE status = 'pending'")
+                            # 检查是否有 pending 任务（用于诊断，排除已拆分父任务）
+                            cursor.execute(
+                                "SELECT COUNT(*) as count FROM tasks WHERE status = 'pending' AND NOT (is_parent = 1 AND COALESCE(child_count, 0) > 0)"
+                            )
                             pending_count = cursor.fetchone()["count"]
                             if pending_count > 0:
                                 logger.warning(
@@ -1637,6 +1639,45 @@ class TaskDB:
             )
             return cursor.rowcount > 0
 
+    def reset_blocked_parent_merge(self, parent_task_id: str) -> bool:
+        """Explicitly reset merge attempt counters for a blocked split parent whose children all completed."""
+        with self.get_cursor() as cursor:
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+                FROM tasks
+                WHERE parent_task_id = ?
+                """,
+                (parent_task_id,),
+            )
+            counts = cursor.fetchone()
+            completed_count = int((counts["completed_count"] if counts else 0) or 0)
+            failed_count = int((counts["failed_count"] if counts else 0) or 0)
+            if failed_count > 0:
+                return False
+            cursor.execute(
+                """
+                UPDATE tasks
+                SET status = 'merging',
+                    child_completed = ?,
+                    merge_attempts = 0,
+                    merge_owner = NULL,
+                    merge_claimed_at = NULL,
+                    merge_error = NULL,
+                    error_message = NULL
+                WHERE task_id = ?
+                  AND is_parent = 1
+                  AND child_count > 0
+                  AND child_count <= ?
+                  AND status IN ('pending', 'processing', 'merging')
+                """,
+                (completed_count, parent_task_id, completed_count),
+            )
+            return cursor.rowcount > 0
+
     def block_parent_merge(
         self, parent_task_id: str, merge_owner: str, error_message: str = None, max_attempts: int = 3
     ) -> bool:
@@ -1811,13 +1852,16 @@ class TaskDB:
         return None
 
     def on_child_task_failed(self, child_task_id: str, error_message: str):
-        """子任务失败回调"""
+        """子任务失败回调：无论父任务处于 processing/pending/merging 均传播失败，并取消未开始的兄弟子任务。"""
+        cancelled_siblings: List[str] = []
+        parent_task_id = None
+        parent_marked = False
         with self.get_cursor() as cursor:
-            # 获取父任务ID
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
                 """
                 SELECT parent_task_id FROM tasks WHERE task_id = ?
-            """,
+                """,
                 (child_task_id,),
             )
             row = cursor.fetchone()
@@ -1826,22 +1870,54 @@ class TaskDB:
                 return  # 不是子任务
 
             parent_task_id = row["parent_task_id"]
+            parent_error = f"Subtask {child_task_id} failed: {error_message}"
 
-            # 标记父任务为失败
+            # 标记父任务为失败（覆盖 processing/pending/merging，避免 parent_waiting 死锁）
             cursor.execute(
                 """
                 UPDATE tasks
                 SET status = 'failed',
                     completed_at = CURRENT_TIMESTAMP,
-                    error_message = ?
+                    error_message = ?,
+                    merge_owner = NULL,
+                    merge_claimed_at = NULL
                 WHERE task_id = ?
-                AND status = 'processing'
-            """,
-                (f"Subtask {child_task_id} failed: {error_message}", parent_task_id),
+                  AND status IN ('processing', 'pending', 'merging')
+                """,
+                (parent_error, parent_task_id),
             )
+            parent_marked = cursor.rowcount > 0
 
-            if cursor.rowcount > 0:
-                logger.error(f"❌ Parent task {parent_task_id} marked as failed due to subtask failure")
+            if parent_marked:
+                cursor.execute(
+                    """
+                    SELECT task_id FROM tasks
+                    WHERE parent_task_id = ? AND status = 'pending' AND task_id != ?
+                    """,
+                    (parent_task_id, child_task_id),
+                )
+                cancelled_siblings = [r["task_id"] for r in cursor.fetchall()]
+                if cancelled_siblings:
+                    sibling_reason = f"Cancelled because sibling subtask {child_task_id} failed"
+                    cursor.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'cancelled',
+                            completed_at = CURRENT_TIMESTAMP,
+                            error_message = ?
+                        WHERE parent_task_id = ? AND status = 'pending' AND task_id != ?
+                        """,
+                        (sibling_reason, parent_task_id, child_task_id),
+                    )
+
+        if parent_marked:
+            logger.error(f"❌ Parent task {parent_task_id} marked as failed due to subtask failure")
+            for sibling_id in cancelled_siblings:
+                self._remove_from_redis_pending(sibling_id)
+            if cancelled_siblings:
+                logger.info(
+                    f"🛑 Cancelled {len(cancelled_siblings)} pending sibling subtasks for failed parent {parent_task_id}"
+                )
 
     def list_expired_completed_children(self, retention_hours: float = 24.0, limit: int = 500) -> List[Dict]:
         """List child working artifacts whose completed parent passed retention."""

@@ -775,6 +775,45 @@ class MinerUWorkerAPI(ls.LitAPI):
     def _is_drain_requested(self) -> bool:
         return is_worker_drain_requested(self.worker_drain_file)
 
+    def _has_sufficient_disk_space(self) -> tuple[bool, float, float]:
+        """Return (ok, free_gb, min_gb) for output_dir partition."""
+        try:
+            min_gb = float(os.getenv("MIN_FREE_DISK_GB", "10"))
+        except (TypeError, ValueError):
+            min_gb = 10.0
+        if min_gb <= 0:
+            return True, 0.0, 0.0
+        probe = Path(getattr(self, "output_dir", ".") or ".")
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            free_gb = shutil.disk_usage(probe).free / (1024**3)
+        except OSError:
+            return True, 0.0, min_gb
+        return free_gb >= min_gb, free_gb, min_gb
+
+    @staticmethod
+    def _release_accelerator_cache_on_oom(exc: BaseException) -> bool:
+        """Best-effort NPU/GPU cache release after an out-of-memory error."""
+        if "out of memory" not in str(exc).lower():
+            return False
+        import gc
+
+        gc.collect()
+        released = False
+        try:
+            import torch
+
+            if hasattr(torch, "npu") and hasattr(torch.npu, "empty_cache"):
+                torch.npu.empty_cache()
+                released = True
+            elif hasattr(torch, "cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                released = True
+        except Exception:
+            pass
+        return released
+
     def _write_worker_activity(self, task_id: str):
         if not self.worker_activity_marker:
             return
@@ -834,6 +873,17 @@ class MinerUWorkerAPI(ls.LitAPI):
                         logger.info(f"⏸️ {self.worker_id} drain requested; skipping new task claims")
                         last_stats_log = loop_count
                     time.sleep(self.poll_interval)
+                    continue
+
+                disk_ok, free_gb, min_gb = self._has_sufficient_disk_space()
+                if not disk_ok:
+                    if loop_count - last_stats_log >= 20 or last_stats_log == 0:
+                        logger.error(
+                            f"💾 {self.worker_id} low disk space on {self.output_dir}: "
+                            f"{free_gb:.2f}GB free < MIN_FREE_DISK_GB={min_gb:.2f}GB; pausing claims"
+                        )
+                        last_stats_log = loop_count
+                    time.sleep(max(self.poll_interval, 5.0))
                     continue
 
                 task = self.task_db.get_next_task(worker_id=self.worker_id)
@@ -1003,6 +1053,8 @@ class MinerUWorkerAPI(ls.LitAPI):
             ):
                 self._mark_task_cancelled(task_id, reason="Cancelled by user")
                 return "cancelled"
+            if self._release_accelerator_cache_on_oom(e):
+                logger.warning(f"🧹 {getattr(self, 'worker_id', 'worker')} released accelerator cache after OOM on {task_id}")
             error_msg = f"{type(e).__name__}: {str(e)}"
             self.task_db.update_task_status(task_id, "failed", error_message=error_msg, worker_id=self.worker_id)
             if parent_task_id:
