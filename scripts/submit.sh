@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
     echo '用法: bash scripts/submit.sh http://部署地址:API端口 [batch_parse_pdfs.py 的附加参数]'
-    echo '默认递归提交 input/，下载标准结果到 output/，自动续跑，成功后归档并移除输入 PDF/Word，全程不使用代理。'
+    echo '默认递归提交 input/ 中的多格式文档（PDF/图片/Word/PPT/WPS/ODT/RTF/Excel/CSV/HTML，排除零散纯文本），下载标准结果到 output/，自动续跑，成功后归档并移除原件，全程不使用代理。'
+    echo '可附加 --no-include-all-docs --include-word 仅处理 PDF/Word，或附加 --include-text 纳入纯文本。'
     echo '地址为天枢 API 地址，不是 vLLM 地址。认证使用 TIANSHU_API_KEY/TOKEN 或 TIANSHU_USER/PASS，未配置时交互输入。'
 }
 if [[ "${1:-}" == '-h' || "${1:-}" == '--help' ]]; then
@@ -60,7 +61,7 @@ exec "$PYTHON_BIN" -u "$PROJECT_DIR/scripts/batch_parse_pdfs.py" \
     --base-url "$API_URL" \
     --input-root "$INPUT_DIR" \
     --output-root "$PROJECT_DIR/output" \
-    --recursive --move-source --include-word \
+    --recursive --move-source --include-all-docs \
     --backend hybrid-auto-engine \
     --lang auto --method auto \
     --batch-size 100 \

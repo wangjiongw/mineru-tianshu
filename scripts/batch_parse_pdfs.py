@@ -2,6 +2,7 @@
 import argparse
 import csv
 import hashlib
+import mimetypes
 import os
 import shutil
 import stat
@@ -24,8 +25,37 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 try:
+    from document_router import (
+        BATCH_DEFAULT_DOC_EXTENSIONS,
+        PLAIN_TEXT_EXTENSIONS,
+    )
     from local_ingest import convert_word_to_pdf_isolated
 except ImportError:
+    BATCH_DEFAULT_DOC_EXTENSIONS = frozenset(
+        {
+            ".pdf",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".webp",
+            ".bmp",
+            ".tiff",
+            ".tif",
+            ".doc",
+            ".docx",
+            ".ppt",
+            ".pptx",
+            ".wps",
+            ".odt",
+            ".rtf",
+            ".xlsx",
+            ".xls",
+            ".csv",
+            ".html",
+            ".htm",
+        }
+    )
+    PLAIN_TEXT_EXTENSIONS = frozenset({".txt", ".md", ".markdown", ".json", ".xml"})
     convert_word_to_pdf_isolated = None
 
 
@@ -35,9 +65,23 @@ def log(msg: str) -> None:
     sys.stdout.flush()
 
 
-def iter_pdfs(root: Path, recursive: bool, include_word: bool = False) -> Iterator[Path]:
-    """Yield PDFs and, when requested, Word documents."""
-    extensions = {".pdf", ".doc", ".docx"} if include_word else {".pdf"}
+def iter_pdfs(
+    root: Path,
+    recursive: bool,
+    include_word: bool = False,
+    *,
+    include_all_docs: bool = False,
+    include_text: bool = False,
+) -> Iterator[Path]:
+    """Yield supported documents according to selected format flags."""
+    if include_all_docs:
+        extensions = set(BATCH_DEFAULT_DOC_EXTENSIONS)
+    elif include_word:
+        extensions = {".pdf", ".doc", ".docx"}
+    else:
+        extensions = {".pdf"}
+    if include_text:
+        extensions |= set(PLAIN_TEXT_EXTENSIONS)
     paths = root.rglob("*") if recursive else root.glob("*")
     yield from sorted(p for p in paths if p.is_file() and p.suffix.lower() in extensions)
 
@@ -229,9 +273,12 @@ def submit_task(
     }
     if batch_id is not None:
         data["batch_id"] = batch_id
+    mime_type = "application/pdf" if pdf_path.suffix.lower() == ".pdf" else (
+        mimetypes.guess_type(str(pdf_path))[0] or "application/octet-stream"
+    )
     for attempt in range(max_retries + 1):
         with pdf_path.open("rb") as f:
-            files = {"file": (pdf_path.name, f, "application/pdf")}
+            files = {"file": (pdf_path.name, f, mime_type)}
             resp = requests.post(url, headers=headers, files=files, data=data, timeout=600)
         if resp.ok:
             return resp.json()["task_id"]
@@ -440,7 +487,7 @@ def save_result(
 def build_output_path(input_root: Path, output_root: Path, pdf_path: Path) -> Path:
     """Mirror input directory structure under output root."""
     rel = pdf_path.relative_to(input_root)
-    return output_root / rel.parent / (rel.name if rel.suffix.lower() in {".doc", ".docx"} else rel.stem)
+    return output_root / rel.parent / (rel.stem if rel.suffix.lower() == ".pdf" else rel.name)
 
 
 def is_output_complete(output_dir: Path, require_artifacts: bool, task_id: Optional[str] = None) -> bool:
@@ -617,6 +664,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Submit in full artifact mode and download every retained result file",
     )
     parser.add_argument("--include-word", action="store_true", help="Convert DOC/DOCX locally with LibreOffice before PDF submission")
+    parser.add_argument(
+        "--include-all-docs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Scan all rich document formats (PDF/images/Word/PPT/WPS/ODT/RTF/Excel/CSV/HTML; excludes loose plain text)",
+    )
+    parser.add_argument(
+        "--include-text",
+        action="store_true",
+        help="Also include plain-text files (.txt/.md/.markdown/.json/.xml) in batch scanning",
+    )
     parser.add_argument("--batch-size", type=int, default=100, help="Max PDFs per submit batch")
     parser.add_argument("--max-retries", type=int, default=0, help="Retries only for server-confirmed failed tasks")
     parser.add_argument("--submit-max-retries", type=int, default=4, help="Retries for transient submit HTTP failures")
@@ -652,7 +710,15 @@ def resolve_base_url(explicit: Optional[str]) -> str:
 
 
 def prepare_tasks(args, input_root: Path, output_root: Path, tasks_file: Path) -> Dict[str, dict]:
-    pdfs = list(iter_pdfs(input_root, args.recursive, args.include_word))
+    pdfs = list(
+        iter_pdfs(
+            input_root,
+            args.recursive,
+            args.include_word,
+            include_all_docs=getattr(args, "include_all_docs", False),
+            include_text=getattr(args, "include_text", False),
+        )
+    )
     if not pdfs and not args.move_source:
         raise ValueError(f"No supported documents found under {input_root}")
     options = {key: getattr(args, key) for key in ("backend", "lang", "method", "download_all_artifacts")}
